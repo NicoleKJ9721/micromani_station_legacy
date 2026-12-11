@@ -1,13 +1,27 @@
 # MicroMani / AppStation
 
-`V20261211` 分支版本。  
+`V20261211` 分支版本。
+
 本项目由 React 操作界面、Python FastAPI 后端和 Windows C++ HAL 组成，支持微操作硬件控制、轻量化 PICO-4 双手柄遥操作（兼容旧 Omega.7 回退）、大寰 PGEA-2-10-O-S 电动夹爪控制（兼容旧 Jodell 回退）、力监测以及 4 相机 5 路同步 LeRobot 数据录制。
 
 本仓库维护项目源码、测试、脚本和文档。真实硬件运动控制通过 DDS 连接现有 Windows `HalServer.exe`；HAL 的 HTTP 接口仅用于本地健康诊断。`V20261211` 未修改 `hal/` 原生二进制边界，克隆源码后仍需准备本机依赖、设备 SDK、运行配置和配套原生程序。
 
 ## V20261211 分支更新说明
 
-本分支在保持旧平台 Windows 部署与运行环境不变的前提下，完成以下核心升级与安全加固：
+本分支基于 `main`（`ba36f29`）创建，在保持旧平台 Windows 部署方式与原生 HAL 二进制不变的前提下，完成硬件外设升级、视觉扩展与安全加固。
+
+### 与 `main` 分支的主要区别
+
+| 维度 | `main` 分支（旧基线 `ba36f29`） | `V20261211` 分支（当前版本） |
+| --- | --- | --- |
+| **默认电动夹爪** | Jodell EPG26-006（0–26 mm），由 HAL 原生 `JodellGripperWorker.exe` / DLL 控制 | **大寰 PGEA-2-10-O-S（0–10 mm）**，Python `pyserial` Modbus-RTU 独立轮询，带 70 °C 降额 / 82 °C 过温保护；保留显式 `gripper.driver="jodell"` 回退，并在 PGEA 模式下硬隔离 HAL 串口避免 COM8/COM9 冲突 |
+| **默认遥操作器** | 双 Omega.7 主手，由 C++ HAL 原生线程闭环映射 | **轻量化 PICO-4 双手柄**（零 ROS 2，优先 `xrobotoolkit_sdk` 120 Hz 轮询，兼容 UDP 49100 / Mock），通过既有 DDS 驱动 `HalServer.exe`；支持 5 档缩放、7 种除颤滤波、旋转锁，保留显式 `teleop.source="omega7"` 回退 |
+| **遥操作实机安全** | 仅围绕 Omega.7 与回放/录制做门控 | 新增**夹爪对位接管**（防启动/重连/休眠松爪）、**握把全局死人开关** + 乘 `dt` 低速摇杆（全档 `< 1 mm/s`）、200 ms 看门狗、读位置失败拒绝启动（严禁全零回退），以及 PICO-4 / 回放 / 策略 / 自动执行 / Omega.7 双向互斥 |
+| **视觉与录制通道** | 3 路标准相机（`global`、`wrist_left`、`wrist_right`，均为 `640×480` @ 30 Hz） | **4 物理相机 → 5 路同步录制流**（统一 30 Hz）：新增 4K `microscope`（`3840×2160` @ 30/60 fps），同帧零时差派生 `observation.images.microscope`（`1280×720`）与 `observation.images.microscope_roi`（`1024×1024` 1:1 局部缩放） |
+| **前端界面与带宽** | 仅支持 3 相机预览、Omega.7 与 26 mm 夹爪起点门禁 | 新增 PICO-4 设置卡/录制快捷卡、显微 4K/ROI 设置与预览切换、PGEA 温度/电流/热保护展示；修复 26 mm 起点硬编码与 30 Hz 显微帧率误判，新增页面不可见自动暂停 MJPEG 流与 `?w=` 缩放降带宽 |
+| **原生 HAL 与数据契约** | `HalServer.exe` + `JodellGripperWorker.exe`；`appstation.dual_arm.operator_sides.v2` | **`hal/` C++ 源码与运行部署边界完全不变**（无需重编 HAL）；沿用 `v2` 数据契约，新增夹爪行程/驱动与显微 ROI 几何续录一致性校验，禁止旧 26 mm 与新 10 mm 数据混录 |
+
+### 详细变更说明
 
 1. **电动夹爪升级为大寰 PGEA-2-10-O-S（0–10 mm）**
    - 新增 Python `pyserial` Modbus-RTU 驱动与独立后台轮询服务（[pgea_modbus.py](backend/core/pgea_modbus.py)、[gripper_pgea.py](backend/drivers/gripper_pgea.py)、[pgea_gripper_service.py](backend/services/pgea_gripper_service.py)），支持初始化找零、清错、位置/电流/电机温度采集、热降额（70 °C）/ 过温保护（82 °C）与 12 列原始采样落盘。
