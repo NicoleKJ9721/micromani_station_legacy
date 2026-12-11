@@ -1,18 +1,40 @@
 # MicroMani / AppStation
 
-V20261211版本
-本项目由 React 操作界面、Python FastAPI 后端和 Windows C++ HAL 组成，支持微操作硬件控制、Omega.7 遥操作、力监测与 LeRobot 数据录制。
+`V20261211` 分支版本。  
+本项目由 React 操作界面、Python FastAPI 后端和 Windows C++ HAL 组成，支持微操作硬件控制、轻量化 PICO-4 双手柄遥操作（兼容旧 Omega.7 回退）、大寰 PGEA-2-10-O-S 电动夹爪控制（兼容旧 Jodell 回退）、力监测以及 4 相机 5 路同步 LeRobot 数据录制。
 
-本仓库维护项目源码、测试、脚本和文档。真实硬件控制通过 DDS 连接 HAL；HAL 的 HTTP 接口仅用于本地健康诊断。克隆源码后仍需准备本机依赖、设备 SDK、运行配置和配套原生程序。
+本仓库维护项目源码、测试、脚本和文档。真实硬件运动控制通过 DDS 连接现有 Windows `HalServer.exe`；HAL 的 HTTP 接口仅用于本地健康诊断。`V20261211` 未修改 `hal/` 原生二进制边界，克隆源码后仍需准备本机依赖、设备 SDK、运行配置和配套原生程序。
+
+## V20261211 分支更新说明
+
+本分支在保持旧平台 Windows 部署与运行环境不变的前提下，完成以下核心升级与安全加固：
+
+1. **电动夹爪升级为大寰 PGEA-2-10-O-S（0–10 mm）**
+   - 新增 Python `pyserial` Modbus-RTU 驱动与独立后台轮询服务（[pgea_modbus.py](backend/core/pgea_modbus.py)、[gripper_pgea.py](backend/drivers/gripper_pgea.py)、[pgea_gripper_service.py](backend/services/pgea_gripper_service.py)），支持初始化找零、清错、位置/电流/电机温度采集、热降额（70 °C）/ 过温保护（82 °C）与 12 列原始采样落盘。
+   - 默认驱动为 `gripper.driver="pgea"`（行程 `10 mm`，录制起点 `storage.recordStartGripperMm=10.0`），保留 `gripper.driver="jodell"` 显式回退路径；在 PGEA 模式下于执行层强制关闭 HAL 原生 Jodell 夹爪遥操作，避免 COM8/COM9 串口争抢。
+   - 自动迁移旧版未显式声明驱动的 26 mm 配置至 PGEA 10 mm，并在续录元信息校验中拒绝 Jodell 26 mm 与 PGEA 10 mm 混录。
+2. **轻量化 PICO-4 双手柄 6-DoF 遥操作（零 ROS 2 依赖）**
+   - 新增纯 Python 遥操作映射与除颤引擎（[teleop_pico/](backend/teleop_pico/)、[pico_teleop.py](backend/services/pico_teleop.py)），优先直连 `xrobotoolkit_sdk`（120 Hz 轮询），同时兼容 UDP 49100 JSON 与本地 Mock 离线联调；运动目标经现有 HAL DDS `motion.replay_absolute_target` / `motion.teleop_stop_side` 下发，无需重编 `HalServer.exe`。
+   - 支持 5 档微操比例（`1:1`、`1:6.7`、`1:20`、`1:100`、`1:500`）、旋转锁定、7 种抗抖滤波（`one_euro`、`ema`、`butterworth_lowpass`、`biquad_notch_lowpass`、`moving_average`、`kalman_cv`、`none`）及前端设置卡/录制快捷卡热切换（[PicoTeleopCard.tsx](frontend/src/views/settings/PicoTeleopCard.tsx)、[PicoTeleopQuickCard.tsx](frontend/src/components/record/PicoTeleopQuickCard.tsx)）。
+   - **实机安全保护**：
+     - 夹爪**对位接管**（`pickupEnabled=true`, 容差 `0.5 mm`）：启动、断线重连、手柄休眠、急停或看门狗恢复后，须先将扳机开度对准夹爪当前实测开口再跟随，防止瞬间松爪掉落工件；
+     - 握把作为**全局死人开关**（`requireForJoystick=true`），松开握把同步冻结位姿与摇杆；摇杆采用乘 `dt` 的速率模式，默认全档位线速度 `< 1 mm/s`（`0.8 / 0.4 / 0.2 / 0.05 / 0.01 mm/s`）；
+     - 200 ms 新鲜度看门狗、浏览器控制租约与急停/力安全锁存拦截、读位置失败直接拒绝启动（严禁回退全零）、以及 PICO-4 / 数据集回放 / 策略执行 / 自动执行 / Omega.7 之间的双向互斥；保留显式切换 `teleop.source="omega7"` 回退路径。
+3. **新增第 4 路 4K 显微相机 → 5 路 LeRobot 同步录制流（统一 30 Hz）**
+   - 物理相机为 4 路：`global`（`640×480`）、`wrist_left`（`640×480`）、`wrist_right`（`640×480`）、`microscope`（4K `3840×2160` @ 30 或 60 fps，默认 30 fps）。
+   - 录制时由同一同步 4K 显微帧零时差派生 `observation.images.microscope`（`1280×720` 全视野）与 `observation.images.microscope_roi`（`1024×1024` 1:1 局部缩放 ROI），总计 5 路 30 Hz 视频流；同步支持实时 `microscope_roi` MJPEG 预览与 `?w=` 缩放、ROI 中心/尺寸配置、复核回看及 ROI 几何续录一致性校验。
+4. **旧平台缺陷修复与带宽优化**
+   - 修复录制起点门禁 26 mm 夹爪硬编码、显微相机 30 Hz 帧率健康误判、相机断线重连旧帧缓存未清理、后台页面 MJPEG 流持续占用带宽（新增 [useDocumentVisible.ts](frontend/src/hooks/useDocumentVisible.ts)）以及多处前后端状态/接口契约不一致问题。
 
 ## 项目结构
 
 | 目录 | 职责 |
 | --- | --- |
-| `frontend/` | React + TypeScript + Zustand 操作界面、遥测、相机预览及录制页面 |
-| `backend/` | Python FastAPI API、业务控制、数据录制、回放及策略接口 |
+| `frontend/` | React + TypeScript + Zustand 操作界面、遥测、4 相机 + 显微 ROI 预览、PICO-4 遥操作控制及录制页面 |
+| `backend/` | Python FastAPI API、PGEA 串口服务、轻量化 PICO-4 遥操作桥接、数据录制、回放及策略接口 |
+| `backend/teleop_pico/` | 零 ROS 2 的 PICO-4 坐标映射、除颤滤波（7 种）与 XRoboToolkit 轮询模块 |
 | `backend/hal_client/`、`backend/native/` | Python 到原生 HAL 的 DDS 控制与遥测通信 |
-| `hal/` | Windows C++20 硬件访问、Omega.7 遥操作、运动及力安全保护 |
+| `hal/` | Windows C++20 硬件访问、传统 Omega.7 遥操作、运动及力安全保护（本分支未变更原生代码） |
 | `scripts/` | 启停、构建辅助、部署与诊断工具 |
 | `docs/` | 架构、协议、数据契约、操作说明与历史验证记录 |
 
@@ -25,11 +47,12 @@ V20261211版本
 | 1 | 界面启动和页面路由 | [main.tsx](frontend/src/main.tsx)、[App.tsx](frontend/src/App.tsx) |
 | 2 | 前端类型、数据连接和操作 | [types.ts](frontend/src/types.ts)、[telemetry.ts](frontend/src/stores/telemetry.ts)、[API](frontend/src/api/index.ts) |
 | 3 | 后端入口、服务装配与配置 | [app.py](backend/app.py)、[app_factory.py](backend/app_factory.py)、[config.py](backend/core/config.py) |
-| 4 | 业务控制与数据录制 | [command_service.py](backend/services/command_service.py)、[dataset_recorder.py](backend/services/dataset_recorder.py) |
-| 5 | Python 与 HAL 的 DDS 通信 | [dds_client.py](backend/hal_client/dds_client.py)、[DDS 说明](docs/dds-bridge.md) |
-| 6 | 原生遥操作与力安全 | [HalServer.cpp](hal/src/HalServer.cpp)、[NativeTeleopController.cpp](hal/src/NativeTeleopController.cpp)、[ForceSafetyLatch.cpp](hal/src/ForceSafetyLatch.cpp) |
-| 7 | 回归测试 | [后端测试](backend/tests)、[前端测试示例](frontend/src/App.test.tsx)、[力核心测试](hal/tests/ForceCoreTests.cpp) |
-| 8 | 构建和运行脚本 | [Start-App.cmd](Start-App.cmd)、[start-stack.ps1](scripts/start-stack.ps1)、[HAL 说明](hal/README.md) |
+| 4 | PGEA 夹爪与 PICO-4 遥操作 | [pgea_gripper_service.py](backend/services/pgea_gripper_service.py)、[pico_teleop.py](backend/services/pico_teleop.py)、[mapper.py](backend/teleop_pico/mapper.py) |
+| 5 | 业务控制与 5 路视觉数据录制 | [command_service.py](backend/services/command_service.py)、[dataset_recorder.py](backend/services/dataset_recorder.py)、[camera_roles.py](backend/core/camera_roles.py) |
+| 6 | Python 与 HAL 的 DDS 通信 | [dds_client.py](backend/hal_client/dds_client.py)、[DDS 说明](docs/dds-bridge.md) |
+| 7 | 原生运动与力安全（HAL） | [HalServer.cpp](hal/src/HalServer.cpp)、[NativeTeleopController.cpp](hal/src/NativeTeleopController.cpp)、[ForceSafetyLatch.cpp](hal/src/ForceSafetyLatch.cpp) |
+| 8 | 回归测试 | [PGEA 测试](backend/tests/test_pgea_gripper.py)、[PICO-4 测试](backend/tests/test_pico_teleop.py)、[显微 ROI 测试](backend/tests/test_microscope_camera.py)、[前端升级回归](frontend/src/upgradeFeatures.test.tsx) |
+| 9 | 构建和运行脚本 | [Start-App.cmd](Start-App.cmd)、[start-stack.ps1](scripts/start-stack.ps1)、[HAL 说明](hal/README.md) |
 
 阅读不需要启动硬件。启动、停止、模型部署和设备探测脚本的作用见阅读指南；脚本中的本机 SDK、模型及 Conda 路径需要与实际安装对应。
 
@@ -37,10 +60,10 @@ V20261211版本
 
 完整硬件运行环境为 Windows，需准备以下依赖：
 
-- Python 3.12+，项目虚拟环境位于 `backend/.venv/`；后端依赖及 `dev`、`dataset` 可选依赖见 [pyproject.toml](backend/pyproject.toml)。
+- Python 3.12+，项目虚拟环境位于 `backend/.venv/`；后端依赖（含 `pyserial>=3.5`、`opencv-python>=4.10.0`）及 `dev`、`dataset` 可选依赖见 [pyproject.toml](backend/pyproject.toml)。
+- 若使用 PICO-4 默认 `xrobotoolkit` 数据源：在 Windows Python 环境中安装 `xrobotoolkit-sdk` 并运行 `XRoboToolkit-PC-Service`（或切换为 UDP 49100 JSON / Mock 模式）。
 - 与前端锁文件兼容的 Node.js / npm；在仓库根目录执行 `npm --prefix frontend ci` 安装前端依赖。
-- MSVC C++20 工具链、Fast-DDS / Fast-CDR，以及设备所需的 LTDMC、Force Dimension 和 Jodell SDK / DLL。
-- 与当前源码配套的 `HalServer.exe`、`JodellGripperWorker.exe` 和后端 Fast-DDS 传输 DLL。构建与配置见 [DDS 说明](docs/dds-bridge.md)及[数据契约与部署说明](docs/data-contract-and-deployment.md)。构建脚本含 Visual Studio Community 和 `F:\opt\ros\jazzy` 路径，使用前应核对本机安装。
+- 复用既有配套 Windows `HalServer.exe`（`V20261211` 未改动 `hal/`，无需重新编译 HAL）；仅在回退传统 Omega.7 + Jodell 模式或修改 C++ HAL 时才需准备 MSVC C++20、Fast-DDS、LTDMC、Force Dimension、Jodell SDK 及 `JodellGripperWorker.exe`。构建与配置见 [DDS 说明](docs/dds-bridge.md)及[数据契约与部署说明](docs/data-contract-and-deployment.md)。
 
 准备好现场配置和原生程序后，从仓库根目录运行：
 
@@ -55,22 +78,38 @@ V20261211版本
 ## 数据与部署边界
 
 - 数据集和 Policy API 使用 `appstation.dual_arm.operator_sides.v2`：操作者左（硬件右）在前，操作者右（硬件左）在后；原始 HAL 遥测保持硬件侧顺序。
-- 运动脉冲为 12 维，含夹爪的策略状态及动作是 14 维；界面平移单位为 μm、旋转为 degree，LeRobot 旋转单位为 mdeg。
-- 力传感器默认来源是 `hkvl_serial`，保留显式 NI-DAQ 配置。历史数据缺少兼容契约时不能直接续录或用作数值策略输入。
-- HAL 变更后，正式部署前须同步构建并部署同源的 `HalServer.exe` 与 `JodellGripperWorker.exe`；native DDS 变更还需重建传输 DLL。无 SDK 骨架不能作为实机程序发布。
+- 运动脉冲为 12 维，含夹爪的策略状态及动作是 14 维；界面平移单位为 μm、旋转为 degree，LeRobot 旋转单位为 mdeg，夹爪单位为 mm（PGEA 默认 0–10 mm，ICF 最小保护开度 1.02 mm）。
+- 视觉通道固定为 4 物理相机 / 5 路录制流（`global`、`wrist_left`、`wrist_right`、`microscope`、`microscope_roi`），相机角色不随机械臂左右侧机械交换。
+- 力传感器默认来源是 `hkvl_serial`，保留显式 NI-DAQ 配置。历史数据缺少兼容契约、夹爪行程不匹配或显微 ROI 几何不一致时，不能直接续录或用作数值策略输入。
+- `V20261211` 未修改 `hal/`；若后续修改 HAL，正式部署前仍须同步构建并部署同源的 `HalServer.exe` 与 `JodellGripperWorker.exe`，native DDS 变更还需重建传输 DLL。无 SDK 骨架不能作为实机程序发布。
 
 完整约束及已知未验证范围见[上传契约](docs/github-upload-contract.md)和[数据契约与部署说明](docs/data-contract-and-deployment.md)。
 
 ## 验证
 
-在仓库根目录使用已有项目环境执行：
+在仓库根目录使用项目环境执行：
 
 ```powershell
-backend/.venv/Scripts/python.exe -m pytest backend/tests/test_units.py backend/tests/test_data_contract.py backend/tests/test_hal_source_contracts.py -q
+# 后端核心升级与契约回归
+backend/.venv/Scripts/python.exe -m pytest backend/tests/test_pgea_gripper.py backend/tests/test_pico_teleop.py backend/tests/test_microscope_camera.py backend/tests/test_units.py backend/tests/test_data_contract.py -q
+
+# 前端类型检查、代码规范、生产构建与单元测试
+npm --prefix frontend run typecheck
+npm --prefix frontend run lint
 npm --prefix frontend run build
+npm --prefix frontend test -- --run
 ```
 
-2026-12-12 源码上传时，上述后端回归 **143 项通过**，前端类型检查及生产构建通过。这是专项验证，不代表完整测试套件或实机验收；本次同步没有部署或启动硬件，也未重新编译 HAL。
+`V20261211` 分支离线验证记录（2026-12-12，Linux 离线环境）：
+
+- **后端静态检查**：Ruff 对全部新增及核心修改模块检查通过（0 报错）。
+- **后端测试**：Pytest 全量套件（排除依赖 Windows PowerShell 的 `test_hal_native_acceptance_report.py` 及可选 `lerobot` 包的 `test_process_video_encoder.py`）**1785 项通过、0 失败**（39 项既有环境跳过）。
+- **前端检查与测试**：`tsc -b`、`eslint . --max-warnings=0`、`vite build` 全部通过；Vitest **61/61 文件、588/588 用例通过**。
+
+**待 Windows 实机验收（离线测试不代表实机安全与性能已验收）**：
+- Windows 下 PGEA-2-10-O-S 真实 RS485（COM8/COM9）通信、初始化找零、开合精度与热降额/过温保护；
+- Windows 下 `xrobotoolkit-sdk` + `XRoboToolkit-PC-Service` 连接 PICO-4 实机手柄，验证双臂映射方向、夹爪对位接管手感、握把死人开关 + 摇杆微调、200 ms 看门狗停机以及与 `HalServer.exe` 的 DDS 联动；
+- 4K 显微相机真实 UVC 采集帧率（30/60 fps）及 4 相机 5 路同步 30 Hz LeRobot 视频编码落盘性能。
 
 ## 源码同步范围
 
