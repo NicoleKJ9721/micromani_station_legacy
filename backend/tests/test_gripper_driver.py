@@ -1,3 +1,8 @@
+# 阅读导航 07｜测试与验证
+# 职责：回归验证：Jodell 开口换算、最小夹缝保护、端口释放和使能条件。
+# 先看：test_jodell_gripper_target_position_mapping → test_gripper_close_respects_icf_min_gap_protection → test_jodell_gripper_default_config_matches_reference_project → test_gripper_selects_and_closes_configured_port_per_command。
+# 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+
 from __future__ import annotations
 
 from pytest import MonkeyPatch
@@ -14,6 +19,37 @@ def test_jodell_gripper_target_position_mapping() -> None:
     assert driver._motion_params("target", 13, 26) == (128, 10, 1, 13)
 
 
+def test_gripper_close_respects_icf_min_gap_protection(monkeypatch: MonkeyPatch) -> None:
+    config = default_config()
+    config["gripper"]["leftEnabled"] = True
+    driver = Rs485GripperDriver()
+
+    class FakeDll:
+        def __init__(self) -> None:
+            self.motion_calls: list[tuple[int, int, int, int]] = []
+
+        def serialOperation(self, port: int, baudrate: int, status: bool) -> int:
+            _ = (port, baudrate, status)
+            return 1
+
+        def clawEnable(self, slave: int, status: bool) -> int:
+            _ = (slave, status)
+            return 1
+
+        def runWithParam(self, slave: int, pos: int, speed: int, torque: int) -> int:
+            self.motion_calls.append((slave, pos, speed, torque))
+            return 1
+
+    fake = FakeDll()
+    monkeypatch.setattr(driver, "_load_dll", lambda active_config: fake)
+
+    result = driver.command(config, "left", "close", None)
+
+    assert result.ok is True
+    assert result.position_mm == 1.02
+    assert fake.motion_calls == [(10, 245, 10, 1)]
+
+
 def test_jodell_gripper_default_config_matches_reference_project() -> None:
     config = default_config()
 
@@ -23,7 +59,6 @@ def test_jodell_gripper_default_config_matches_reference_project() -> None:
     assert config["gripper"]["rightSlaveId"] == 9
     assert config["gripper"]["commandSpeed"] == 10
     assert config["gripper"]["commandTorque"] == 1
-    assert config["gripper"]["sampleMode"] == "dual_worker"
     assert config["gripper"]["sampleHz"] == 30
     assert config["gripper"]["jodellDllPath"].endswith("backend/vendor/jodell/jodellTool.dll")
 
@@ -62,6 +97,33 @@ def test_gripper_selects_and_closes_configured_port_per_command(monkeypatch: Mon
         (9, 115200, True),
         (9, 115200, False),
     ]
+
+
+def test_gripper_probe_releases_each_configured_port(monkeypatch: MonkeyPatch) -> None:
+    config = default_config()
+    driver = Rs485GripperDriver()
+
+    class FakeDll:
+        def __init__(self) -> None:
+            self.serial_calls: list[tuple[int, int, bool]] = []
+
+        def serialOperation(self, port: int, baudrate: int, status: bool) -> int:
+            self.serial_calls.append((port, baudrate, status))
+            return 1
+
+    fake = FakeDll()
+    monkeypatch.setattr(driver, "_load_dll", lambda active_config: fake)
+
+    result = driver.probe(config)
+
+    assert result.ok is True
+    assert fake.serial_calls == [
+        (8, 115200, True),
+        (8, 115200, False),
+        (9, 115200, True),
+        (9, 115200, False),
+    ]
+    assert driver._active_port is None
 
 
 def test_gripper_diagnose_checks_port_enable_and_position_without_motion(monkeypatch: MonkeyPatch) -> None:

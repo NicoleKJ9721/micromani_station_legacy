@@ -1,4 +1,17 @@
+/*
+ * 阅读导航 02｜前端契约与状态
+ * 职责：集中声明配置、遥测、录制、诊断与页面状态类型；与后端 schemas 对照阅读。
+ * 先看：ConnectionState → TelemetryLinkState → TelemetryLinkStatus → LogLevel。
+ * 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+ */
 export type ConnectionState = 'ok' | 'warn' | 'error' | 'checking' | 'pending'
+
+export type TelemetryLinkState = 'connecting' | 'live' | 'stale' | 'offline'
+
+export interface TelemetryLinkStatus {
+  state: TelemetryLinkState
+  lastFrameReceivedAt: number | null
+}
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR'
 
@@ -43,12 +56,14 @@ export interface DiagnosticItem {
 }
 
 export interface CameraTelemetry {
-  key: 'global' | 'wrist_left' | 'wrist_right'
+  key: DatasetCameraKeyApi
   label: string
   fps: number
   timestampSkewMs: number
   frameAgeMs: number
   health: ConnectionState
+  backend?: string | null
+  workerActive?: boolean | null
 }
 
 export interface CameraTuningProfile {
@@ -61,6 +76,7 @@ export interface CameraTuningProfile {
 export interface Omega7Telemetry {
   side: 'left' | 'right'
   connected: boolean
+  physicalConnected?: boolean | null
   calibrated: boolean
   openId: number
   deviceId: number
@@ -75,6 +91,140 @@ export interface Omega7Telemetry {
   message: string
 }
 
+export interface ForceSideStatus {
+  port?: string
+  connected?: boolean
+  healthy?: boolean
+  sampleAgeMs?: number
+  sampleHz?: number
+  validFrames?: number
+  crcErrors?: number
+  nonFiniteFrames?: number
+  resyncBytes?: number
+  error?: string
+  axisSign?: number[]
+  tareBias?: number[]
+  sensorTareBias?: number[]
+}
+
+export interface ForceCalibrationSideStatus {
+  bias?: number[]
+  preMean?: number[]
+  preStdDev?: number[]
+  prePeakToPeak?: number[]
+  residualMean?: number[]
+  residualStdDev?: number[]
+  residualPeakToPeak?: number[]
+}
+
+export interface ForceStatus {
+  sampleVoltage?: boolean | null
+  source?: 'nidaq' | 'hkvl_serial' | 'test' | string
+  protocol?: string
+  sensorRawLeft?: number[]
+  sensorRawRight?: number[]
+  leftRightSkewMs?: number
+  calibration?: {
+    state?: 'not_required' | 'waiting_sensors' | 'checking_stability' | 'taring' | 'validating' | 'ready' | 'failed' | string
+    progress?: number
+    reason?: string
+    completedAtUnixMs?: number
+    sides?: { left?: ForceCalibrationSideStatus; right?: ForceCalibrationSideStatus }
+  }
+  sides?: {
+    left?: ForceSideStatus
+    right?: ForceSideStatus
+  }
+  safety?: {
+    latched?: boolean
+    reason?: string
+    side?: string
+    channel?: string
+    value?: number
+    canAcknowledge?: boolean
+    acknowledgeBlocker?: string
+  }
+  compliance?: {
+    enabled?: boolean
+    left?: Record<string, unknown>
+    right?: Record<string, unknown>
+  }
+}
+
+/** HAL 结构化夹爪读数：同一次读取的位置、状态与 gCU 电流原码；各字段只在对应有效标志为 true 时可信。 */
+export interface GripperFeedbackSample {
+  seq: number
+  monotonicUs: number
+  timestampSource?: 'worker' | 'hal_midpoint'
+  transport?: string
+  positionValid: boolean
+  statusValid: boolean
+  currentValid: boolean
+  positionRaw: number
+  currentRaw: number
+  gACT: number
+  gGTO: number
+  gSTA: number
+  gOBJ: number
+  fault: number
+}
+
+/** HAL 自上次重置以来的真实读数统计。 */
+export interface GripperSampleStats {
+  samples: number
+  spanMs: number
+  effectiveHz: number
+  maxGapMs: number
+}
+
+/** scripts/calibrate_gripper_force.py 生成的单侧夹持力标定（硬件侧）。 */
+export interface GripperForceCalibration {
+  version: number
+  port: string
+  slaveId: number
+  calibratedAtUnixMs?: number
+  reference?: string
+  baseline: { currentMeanRaw: number; currentStdRaw: number; currentMaxRaw: number; contactThresholdRaw: number }
+  rfcToForceN: {
+    slope: number
+    intercept: number
+    rmsResidualN: number
+    hysteresisN?: number
+    rfcMin: number
+    rfcMax: number
+    forceMinN?: number
+    forceMaxN?: number
+  }
+  holdCurrentRaw: { slope: number; intercept: number; rmsResidualRaw?: number }
+}
+
+export interface GripperSideStatus {
+  ok?: boolean | null
+  message?: string
+  positionMm?: number | null
+  targetMm?: number | null
+  lastCommandTs?: number
+  sample?: GripperFeedbackSample | null
+  sampleStats?: GripperSampleStats | null
+  serial?: {
+    port?: string
+    slaveId?: number
+    baudrate?: number
+  }
+}
+
+export interface GripperStatus {
+  nativeManaged?: boolean
+  running?: boolean
+  requestedRunning?: boolean
+  /** HAL 实际生效的夹持力原码、worker 传输方式与读取间隔。 */
+  command?: { torque?: number; speed?: number; transport?: string; sampleIntervalMs?: number } | null
+  sides?: {
+    left?: GripperSideStatus
+    right?: GripperSideStatus
+  }
+}
+
 export interface TelemetryFrame {
   timestamp: number
   elapsedSec: number
@@ -82,8 +232,11 @@ export interface TelemetryFrame {
   gripperPositions: number[]
   motionEnabled: { left: boolean | null; right: boolean | null }
   motionAxisEnabled: { left: Array<boolean | null>; right: Array<boolean | null> }
+  motionAxisEnabledConfirmed?: { left: boolean[]; right: boolean[] }
   forceLeft: number[]
   forceRight: number[]
+  forceStatus?: ForceStatus
+  gripperStatus?: GripperStatus
   dangerIndex: number
   recording: boolean
   episodeCount: number
@@ -99,6 +252,9 @@ export interface TelemetryFrame {
 
 export interface TelemetrySample {
   time: number
+  /** 未标定 NI-DAQ 历史使用电压；旧样本沿用 SI 约定。 */
+  forceVoltage?: boolean
+  forceHealthy?: { left: boolean; right: boolean }
   joints: number[]
   forceLeft: number[]
   forceRight: number[]
@@ -126,6 +282,33 @@ export interface ArmMotionProfile {
   rotation: MotionAxisProfile
 }
 
+export interface ForceComplianceSideConfig {
+  mappingConfirmed: boolean
+  matrix: number[]
+  deadbandN: number[]
+  gainUmPerNs: number[]
+  maxStepUm: number[]
+  maxOffsetUm: number[]
+}
+
+export interface MotionKinematicsConfig {
+  source: string
+  axisOrder: string[]
+  leftAxisMap: number[]
+  rightAxisMap: number[]
+  leftPhysicalAxis: number[]
+  rightPhysicalAxis: number[]
+  axisUnitSpec: string[]
+  leftPulsePerUnit: number[]
+  rightPulsePerUnit: number[]
+  leftDirectionSign: number[]
+  rightDirectionSign: number[]
+  leftSignedPulsePerUnit: number[]
+  rightSignedPulsePerUnit: number[]
+  syncActionPulseCoeff: boolean
+  updatedAt: string
+}
+
 export interface AxisSoftLimitConfig {
   min: number
   max: number
@@ -140,6 +323,18 @@ export interface ArmSoftLimitConfig {
   yaw: AxisSoftLimitConfig
 }
 
+export interface RotationWorkLimitSideConfig {
+  roll: AxisSoftLimitConfig
+  pitch: AxisSoftLimitConfig
+  yaw: AxisSoftLimitConfig
+}
+
+export interface RotationWorkLimitConfig {
+  enabled: boolean
+  left: RotationWorkLimitSideConfig
+  right: RotationWorkLimitSideConfig
+}
+
 export interface MotionOriginConfig {
   valid: boolean
   leftValid: boolean
@@ -147,11 +342,39 @@ export interface MotionOriginConfig {
   leftPulse: number[]
   rightPulse: number[]
   updatedAt: number
+  previousValid: boolean
+  previousLeftPulse: number[]
+  previousRightPulse: number[]
+  previousUpdatedAt: number
 }
 
-export interface MotionStartupHomeConfig {
-  enabled: boolean
-  mode: 'work_origin'
+export interface MotionHomeReferenceConfig {
+  valid: boolean
+  leftValid: boolean
+  rightValid: boolean
+  leftPulse: number[]
+  rightPulse: number[]
+  leftAxisConfirmed: boolean[]
+  rightAxisConfirmed: boolean[]
+  leftAxisInstanceId?: string[]
+  rightAxisInstanceId?: string[]
+  leftAxisLimitReference?: boolean[]
+  rightAxisLimitReference?: boolean[]
+  updatedAt: number
+}
+
+export interface MotionWorkOriginOffsetConfig {
+  valid: boolean
+  leftValid: boolean
+  rightValid: boolean
+  leftPulseDelta: number[]
+  rightPulseDelta: number[]
+  updatedAt: number
+}
+
+export interface MotionRelativeSoftLimitsConfig {
+  left: ArmSoftLimitConfig
+  right: ArmSoftLimitConfig
 }
 
 export type ManualControlSide = 'left' | 'right'
@@ -160,9 +383,10 @@ export type ManualSpeedMode = 'fine' | 'medium' | 'coarse'
 export type ManualGripperCommand = 'enable' | 'disable' | 'open' | 'close' | 'home' | 'target' | 'stop'
 export type PicoVisionCameraSource = CameraTelemetry['key']
 export type PicoVisionRotation = 'none' | 'cw90' | 'ccw90' | '180'
-export type Omega7StabilityMode = 'track' | 'hold' | 'free'
+export type Omega7StabilityMode = 'track' | 'hold' | 'off'
+export type TeleopControlMode = 'velocity_admittance' | 'incremental_position'
 
-export type RecorderPhase = 'idle' | 'recording' | 'resetting' | 'saving' | 'finishing'
+export type RecorderPhase = 'idle' | 'starting' | 'recording' | 'interrupted' | 'reviewing' | 'resetting' | 'saving' | 'discarding' | 'finishing'
 
 export interface EpisodeRecord {
   index: number
@@ -172,15 +396,63 @@ export interface EpisodeRecord {
   maxForceLeft: number
   maxForceRight: number
   lateFrames: number
-  cameraDrops: { global: number; wristLeft: number; wristRight: number }
+  cameraDrops: { global: number; wristLeft: number; wristRight: number; microscope?: number }
+}
+
+export interface RecordTrainingQualitySide {
+  hardwareSide?: 'left' | 'right'
+  startTranslationNormUm?: number
+  startRotationMaxMdeg?: number
+  startStateGripperMm?: number
+  startActionGripperMm?: number
+  firstSecondMinActionGripperMm?: number | null
+  endStateGripperMm?: number
+  endActionGripperMm?: number
+  translationRangeUm?: number[]
+  maxTranslationRangeUm?: number
+  actionGripperMinMm?: number
+  actionGripperMaxMm?: number
+}
+
+export interface RecordTrainingQuality {
+  version?: string
+  activeDatasetSides?: Array<'left' | 'right'>
+  sides?: Partial<Record<'left' | 'right', RecordTrainingQualitySide>>
+}
+
+export interface RecordQualityReason {
+  severity: 'accept' | 'review' | 'rerecord'
+  code: string
+  message: string
+}
+
+export interface RecordQualityAssessment {
+  version?: string
+  recommendation: 'accept' | 'review' | 'rerecord'
+  reasons: RecordQualityReason[]
+  lateRate?: number
+  cameraDropRates?: Partial<Record<DatasetCameraKeyApi, number>>
 }
 
 export interface RecordQualityReport extends EpisodeRecord {
   warnings: string[]
   passed: boolean
+  maxSkewMs?: number
+  cameraMinFps?: Partial<Record<DatasetCameraKeyApi, number>>
+  cameraWorkerFallbacks?: string[]
+  trainingQuality?: RecordTrainingQuality
+  qualityAssessment?: RecordQualityAssessment
+}
+
+export interface Participation {
+  version: 'appstation.participation.v1'
+  arms: Array<'left' | 'right'>
+  grippers: Array<'left' | 'right'>
 }
 
 export interface RecordSessionState {
+  participation?: Participation
+  startError: string | null
   datasetName: string
   task: string
   targetEpisodes: number
@@ -188,6 +460,7 @@ export interface RecordSessionState {
   resetTimeS: number
   currentEpisode: number
   savedEpisodes: number
+  sessionSavedEpisodes: number
   episodeHistory: EpisodeRecord[]
   latestQualityReport: RecordQualityReport | null
   phase: RecorderPhase
@@ -197,12 +470,17 @@ export interface RecordSessionState {
   recorderLateFrames: number
   recorderElapsedS: number
   recorderTotalS: number
+  resetPending: boolean
+  resetRequiredSides: ManualControlSide[]
+  resetReturnedSides: ManualControlSide[]
+  resetReady: boolean
+  returnOriginInFlight: boolean
   forceTareActive: boolean
   speedMode: ManualSpeedMode
 }
 
 export type DatasetEpisodeStatusApi = 'valid' | 'review' | 'invalid'
-export type DatasetCameraKeyApi = 'global' | 'wrist_left' | 'wrist_right'
+export type DatasetCameraKeyApi = 'global' | 'wrist_left' | 'wrist_right' | 'microscope'
 
 export interface DatasetFeatureApi {
   dtype?: string
@@ -230,7 +508,34 @@ export interface DatasetEpisodeSampleApi {
   images?: Partial<Record<DatasetCameraKeyApi, string>>
 }
 
+export interface DatasetEpisodeMotionOriginApi {
+  valid?: boolean
+  leftValid?: boolean
+  rightValid?: boolean
+  leftPulse?: number[]
+  rightPulse?: number[]
+  updatedAt?: number
+  positionSource?: string
+  configHash?: string
+}
+
+export interface DatasetEpisodeMotionCalibrationApi {
+  kinematics?: Partial<MotionKinematicsConfig>
+  teleop?: {
+    strategyVersion?: string
+    mappingMode?: string
+    leftImpulseCoeff?: number[]
+    rightImpulseCoeff?: number[]
+    leftDirectionSign?: number[]
+    rightDirectionSign?: number[]
+    syncImpulseCoeffFromKinematics?: boolean
+  }
+  stateUnitSpec?: string[]
+  configHash?: string
+}
+
 export interface DatasetEpisodeApi {
+  participation?: Participation | null
   id: string
   name: string
   task: string
@@ -249,6 +554,8 @@ export interface DatasetEpisodeApi {
   features?: DatasetFeatureSummaryApi
   featureSummary?: DatasetFeatureSummaryApi
   cameraResolutions?: Partial<Record<DatasetCameraKeyApi, DatasetCameraResolutionApi>>
+  motionOrigin?: DatasetEpisodeMotionOriginApi
+  motionCalibration?: DatasetEpisodeMotionCalibrationApi
 }
 
 export interface DatasetApi {
@@ -311,6 +618,22 @@ export interface ManualControlState {
   axisOffsets: Record<string, number>
 }
 
+export interface HardwareHomeSideConfig {
+  positiveLimitFastVelocityUi?: number
+  positiveLimitBackoffUi?: number
+  positiveLimitTimeoutSec?: number
+  direction: number[]
+  velocityMode: number[]
+  mode: number[]
+  ezCount: number[]
+  logic: number[]
+  lowVelocityUi: number[]
+  highVelocityUi: number[]
+  accTimeSec: number[]
+  decTimeSec: number[]
+  maxSearchUi: number[]
+}
+
 export interface AppConfig {
   hal: {
     baseUrl: string
@@ -325,14 +648,18 @@ export interface AppConfig {
     wristLeftIdentity?: string
     wristRight: string
     wristRightIdentity?: string
+    microscopeEnabled?: boolean
+    microscopeIdentity?: string
     previewResolution: string
     globalResolution?: string
     wristLeftResolution?: string
     wristRightResolution?: string
     fps: number
-    tuning: Record<CameraTelemetry['key'], CameraTuningProfile>
+    tuningDefaultsVersion?: string
+    tuning: Record<Exclude<DatasetCameraKeyApi, 'microscope'>, CameraTuningProfile>
   }
   force: {
+    source: 'nidaq' | 'hkvl_serial'
     leftIp: string
     rightIp: string
     port: number
@@ -349,6 +676,22 @@ export interface AppConfig {
     lowpassEnabled: boolean
     lowpassCutoffHz: number
     swapHands: boolean
+    serial: {
+      protocol: 'hkvl_active_v1'
+      leftPort: string
+      rightPort: string
+      baudrate: number
+      expectedSampleHz: number
+    }
+    axisSign: {
+      left: number[]
+      right: number[]
+    }
+    compliance: {
+      enabled: boolean
+      left: ForceComplianceSideConfig
+      right: ForceComplianceSideConfig
+    }
   }
   motion: {
     leftCardNo: number
@@ -359,12 +702,18 @@ export interface AppConfig {
     yawSoftLimitDeg: number
     positionSource: 'dmc_get_position' | 'dmc_get_encoder'
     workOriginStrategyVersion: string
+    homeReferenceVersion: string
     origin: MotionOriginConfig
-    homeOnStartup: MotionStartupHomeConfig
+    homeReference: MotionHomeReferenceConfig
+    hardwareHome?: { left: HardwareHomeSideConfig; right: HardwareHomeSideConfig }
+    workOriginOffset: MotionWorkOriginOffsetConfig
+    relativeSoftLimits: MotionRelativeSoftLimitsConfig
     leftProfile: ArmMotionProfile
     rightProfile: ArmMotionProfile
     leftSoftLimits: ArmSoftLimitConfig
     rightSoftLimits: ArmSoftLimitConfig
+    rotationWorkLimits: RotationWorkLimitConfig
+    kinematics: MotionKinematicsConfig
   }
   gripper: {
     leftPort: string
@@ -380,12 +729,20 @@ export interface AppConfig {
     commandForceLimitN: number
     commandSpeed: number
     commandTorque: number
-    sampleMode: 'direct' | 'dual_worker'
+    icfTargetProtectionEnabled: boolean
+    icfTargetMinGapMm: number
     sampleHz: number
     sampleStaleMs: number
     sampleEnableOnNegative: boolean
     workerCommandTimeoutSec: number
     forceFeedbackAvailable: boolean
+    /** worker 访问夹爪的方式；modbus 需现场验收后启用。 */
+    workerTransport?: 'dll' | 'modbus'
+    forceCalibration?: {
+      applyCommandForceLimit: boolean
+      left: GripperForceCalibration | null
+      right: GripperForceCalibration | null
+    }
   }
   safety: {
     fxyWarnN: number
@@ -396,6 +753,9 @@ export interface AppConfig {
     momentStopNm: number
     yawSoftLimitDeg: number
     watchdogMs: number
+    /** 回放跟踪偏差停机阈值（平移 μm / 旋转 °）。 */
+    replayTrackingLimitUm: number
+    replayTrackingLimitDeg: number
   }
   zmq: {
     observationPush: string
@@ -405,6 +765,7 @@ export interface AppConfig {
   storage: {
     datasetRoot: string
     recordFps: number
+    recordForce: boolean
     videoCrf: number
     pushToHub: boolean
   }
@@ -426,6 +787,31 @@ export interface AppConfig {
     cameraSource: PicoVisionCameraSource
   }
   teleop: {
+    controlMode: TeleopControlMode
+    nativeLoopHz: number
+    nativeTranslationDeadzoneM: number
+    nativeTranslationFullScaleM: number
+    nativeRotationDeadzoneDeg: number
+    nativeRotationFullScaleDeg: number
+    nativeVelocitySmoothingMs: number
+    kalmanFilterEnabled: boolean
+    kalmanBeta: number
+    kalmanMinVariance: number
+    kalmanMaxVariance: number
+    kalmanDtMinSec: number
+    kalmanDtMaxSec: number
+    kalmanTranslationPositionVariance: number
+    kalmanTranslationVelocityVariance: number
+    kalmanTranslationMeasurementVariance: number
+    kalmanTranslationProcessPositionVariance: number
+    kalmanTranslationProcessVelocityVariance: number
+    kalmanRotationPositionVariance: number
+    kalmanRotationVelocityVariance: number
+    kalmanRotationMeasurementVariance: number
+    kalmanRotationProcessPositionVariance: number
+    kalmanRotationProcessVelocityVariance: number
+    kalmanTranslationIntentVelocityThreshold: number
+    kalmanRotationIntentVelocityThreshold: number
     coarse: number
     medium: number
     fine: number
@@ -439,18 +825,25 @@ export interface AppConfig {
     rightGravityCompensation: boolean
     leftForceFeedback: boolean
     rightForceFeedback: boolean
+    leftGravityScale: number
+    rightGravityScale: number
     strategyVersion: string
+    mappingMode: 'direct' | 'legacy'
     swapHands: boolean
+    swapTeleopChannels: boolean
     leftTranslationScale: number
     rightTranslationScale: number
     leftRotationScale: number
     rightRotationScale: number
+    homeBeforeStart: boolean
     leftAxisOutputScale: number[]
     rightAxisOutputScale: number[]
     translationStepUm: number
     rotationStepDeg: number
     translationStepLimitPulse: number
     rotationStepLimitPulse: number
+    translationPulseDeadband: number
+    rotationPulseDeadband: number
     translationDeadzone: number
     rotationDeadzone: number
     incrementalTranslationMinEffectiveDelta: number
@@ -461,12 +854,25 @@ export interface AppConfig {
     rotationMaxVelocityDegS: number
     motionProfileAccSec: number
     motionProfileDecSec: number
+    continuousIncrementMode: boolean
+    translationInputEpsilon: number
+    rotationInputEpsilon: number
+    translationMinActivePulse: number
+    rotationMinActivePulse: number
+    continuousMicroConfirmTicks: number
+    diagLog: boolean
     leftEnabledAxes: boolean[]
     rightEnabledAxes: boolean[]
+    softLimitUnitSpec: string[]
     leftSoftLimitMin: number[]
     leftSoftLimitMax: number[]
     rightSoftLimitMin: number[]
     rightSoftLimitMax: number[]
+    leftImpulseCoeff: number[]
+    rightImpulseCoeff: number[]
+    leftDirectionSign: number[]
+    rightDirectionSign: number[]
+    syncImpulseCoeffFromKinematics: boolean
     requireClutch: boolean
     stabilityMode: Omega7StabilityMode
     tcpFallbackPort: number
@@ -477,12 +883,21 @@ export interface AppConfig {
       leftGapMaxMm: number
       rightGapMinMm: number
       rightGapMaxMm: number
+      leftGapInvert: boolean
+      rightGapInvert: boolean
       openThreshold: number
       closeThreshold: number
       gripSpeed: number
       gripTorque: number
+      positionDeadbandCounts: number
+      minCommandIntervalMs: number
+      autoGapCalibration: boolean
+      autoGapMinSpanMm: number
+      autoGapMarginMm: number
       releaseSpeed: number
       releaseTorque: number
+      leftSourceHand: string
+      rightSourceHand: string
       objectDetectMargin: number
       buttonFallback: boolean
       diagLog: boolean
@@ -505,6 +920,8 @@ export interface MotionCardSnapshotConfig {
   positionSource: AppConfig['motion']['positionSource']
   profile: ArmMotionProfile
   softLimits: ArmSoftLimitConfig
+  rotationWorkLimitEnabled: boolean
+  rotationWorkLimits: RotationWorkLimitSideConfig
 }
 
 export type ParameterSnapshot =

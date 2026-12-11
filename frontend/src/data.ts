@@ -1,4 +1,12 @@
+/*
+ * 阅读导航 02｜前端契约与状态
+ * 职责：提供前端默认配置、诊断初值与显示标签；包含操作者侧和硬件侧的转换函数。
+ * 先看：RobotSide → hardwareSideForOperatorSide → operatorSideForHardwareSide → operatorSideLabel。
+ * 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+ */
 import type { AppConfig, DiagnosticItem, LogChannel } from './types'
+
+export const microscopeFps = 60
 
 export const axisNames = [
   'L-X',
@@ -16,10 +24,38 @@ export const axisNames = [
 ]
 
 export const forceChannels = ['Fx', 'Fy', 'Fz', 'Mx', 'My', 'Mz']
+/** 实时监看与数据集回放按 X/Y/Z 共用色相。 */
+export const axisHues = ['#1f6fd1', '#c0399a', '#14919b']
 
 export const semanticAxes = ['X', 'Y', 'Z', 'Roll', 'Pitch', 'Yaw'] as const
 
 export type RobotSide = 'left' | 'right'
+
+export function hardwareSideForOperatorSide(side: RobotSide): RobotSide {
+  return side === 'left' ? 'right' : 'left'
+}
+
+export function operatorSideForHardwareSide(side: RobotSide): RobotSide {
+  return side === 'left' ? 'right' : 'left'
+}
+
+export function operatorSideLabel(side: RobotSide) {
+  return side === 'left' ? '左臂' : '右臂'
+}
+
+/** 力觉数据源对应的显示型号，随 config.force.source 实时切换。 */
+export function forceSensorModelLabel(source?: string) {
+  return source === 'hkvl_serial' ? 'HKVL-36A' : 'Nano-17'
+}
+
+export function hardwareChannelLabel(side: RobotSide) {
+  return side === 'left' ? '硬件左侧通道' : '硬件右侧通道'
+}
+
+export const motionCardModelByNo: Record<number, string> = {
+  0: 'DMC5C10',
+  1: 'DMC3C00',
+}
 
 export const armHardwareSpecs = {
   left: {
@@ -56,7 +92,7 @@ export const axisHardwareSpecs = [
     model: 'KXL0605-C1-C',
     leftPulsePerUnit: 5000,
     rightPulsePerUnit: 5000,
-    softLimit: '按标定工作原点配置',
+    softLimit: '机械行程 50 mm',
     warning: false,
   },
   {
@@ -64,9 +100,9 @@ export const axisHardwareSpecs = [
     unit: 'µm',
     travel: '75 mm',
     model: 'KXL06075-C1-G4',
-    leftPulsePerUnit: 10000,
+    leftPulsePerUnit: 5000,
     rightPulsePerUnit: 10000,
-    softLimit: '按标定工作原点配置',
+    softLimit: '机械行程 75 mm',
     warning: false,
   },
   {
@@ -75,8 +111,8 @@ export const axisHardwareSpecs = [
     travel: '75 mm',
     model: 'KXL06075-C1-G4',
     leftPulsePerUnit: 10000,
-    rightPulsePerUnit: 10000,
-    softLimit: '按标定工作原点配置',
+    rightPulsePerUnit: 5000,
+    softLimit: '机械行程 75 mm',
     warning: false,
   },
   {
@@ -84,9 +120,9 @@ export const axisHardwareSpecs = [
     unit: '°',
     travel: '360°',
     model: 'KRW04360M-LC',
-    leftPulsePerUnit: 1666.6667,
-    rightPulsePerUnit: 1666.6667,
-    softLimit: '按标定工作原点配置',
+    leftPulsePerUnit: 1666.666667,
+    rightPulsePerUnit: 1666.666667,
+    softLimit: '硬件零点 ±100°',
     warning: false,
   },
   {
@@ -96,7 +132,7 @@ export const axisHardwareSpecs = [
     model: 'KRW06360M-LC',
     leftPulsePerUnit: 2500,
     rightPulsePerUnit: 2500,
-    softLimit: '建议 ±70° 起步验证',
+    softLimit: '硬件零点 ±100°',
     warning: false,
   },
   {
@@ -104,9 +140,9 @@ export const axisHardwareSpecs = [
     unit: '°',
     travel: '±8°',
     model: 'KGW04040M-LC',
-    leftPulsePerUnit: 3333.3333,
+    leftPulsePerUnit: 3333.333,
     rightPulsePerUnit: 3333.3333,
-    softLimit: '必须 ≤ ±7.5°',
+    softLimit: '硬件零点 ±7°（机械 ±8°）',
     warning: true,
   },
 ] as const
@@ -114,8 +150,8 @@ export const axisHardwareSpecs = [
 export const cameraHardwareSpecs = {
   global: {
     label: '全局相机',
-    model: 'AR0234',
-    device: 'AR0234 / index 1',
+    model: 'IMX335',
+    device: 'IMX335 / index 1',
     rawResolution: '1920x1080',
     previewResolution: '640x480',
     fps: 30,
@@ -123,8 +159,8 @@ export const cameraHardwareSpecs = {
   },
   wrist_left: {
     label: '左腕相机',
-    model: 'IMX258',
-    device: 'IMX258 / index 2',
+    model: 'IMX335',
+    device: 'IMX335 / index 0',
     rawResolution: '1920x1080',
     previewResolution: '640x480',
     fps: 30,
@@ -132,8 +168,8 @@ export const cameraHardwareSpecs = {
   },
   wrist_right: {
     label: '右腕相机',
-    model: 'IMX258',
-    device: 'IMX258 / index 0',
+    model: 'IMX335',
+    device: 'IMX335 / index 2',
     rawResolution: '1920x1080',
     previewResolution: '640x480',
     fps: 30,
@@ -173,26 +209,95 @@ export const omega7Spec = {
 
 export const defaultMotionProfile = {
   translation: {
-    startSpeed: 100,
-    maxSpeed: 1000,
+    startSpeed: 300,
+    maxSpeed: 4000,
     accTimeSec: 0.05,
     decTimeSec: 0.05,
   },
   rotation: {
-    startSpeed: 0.3,
-    maxSpeed: 3,
-    accTimeSec: 0.02,
-    decTimeSec: 0.02,
+    startSpeed: 0.5,
+    maxSpeed: 6,
+    accTimeSec: 0.05,
+    decTimeSec: 0.05,
   },
 }
 
 export const defaultSoftLimits = {
-  x: { min: -40000000, max: 40000000 },
-  y: { min: -20000000, max: 20000000 },
-  z: { min: -20000000, max: 20000000 },
-  roll: { min: -120000, max: 120000 },
-  pitch: { min: -80000, max: 80000 },
-  yaw: { min: -60000, max: 60000 },
+  x: { min: -1000000000, max: 1000000000 },
+  y: { min: -1000000000, max: 1000000000 },
+  z: { min: -1000000000, max: 1000000000 },
+  roll: { min: -100000, max: 100000 },
+  pitch: { min: -100000, max: 100000 },
+  yaw: { min: -7000, max: 7000 },
+}
+
+export const defaultLeftSoftLimits = {
+  x: { min: -1000000000, max: 1000000000 },
+  y: { min: -1000000000, max: 1000000000 },
+  z: { min: -1000000000, max: 1000000000 },
+  roll: { min: -5000, max: 95000 },
+  pitch: { min: -30000, max: 30000 },
+  yaw: { min: -7000, max: 7000 },
+}
+
+export const defaultRightSoftLimits = {
+  x: { min: -1000000000, max: 1000000000 },
+  y: { min: -1000000000, max: 1000000000 },
+  z: { min: -1000000000, max: 1000000000 },
+  roll: { min: -95000, max: 5000 },
+  pitch: { min: -30000, max: 30000 },
+  yaw: { min: -7000, max: 7000 },
+}
+
+export const defaultRelativeSoftLimits = {
+  left: {
+    x: { min: -25000, max: 25000 },
+    y: { min: -37500, max: 37500 },
+    z: { min: -37500, max: 37500 },
+    roll: { min: -5000, max: 95000 },
+    pitch: { min: -30000, max: 30000 },
+    yaw: { min: -7000, max: 7000 },
+  },
+  right: {
+    x: { min: -25000, max: 25000 },
+    y: { min: -37500, max: 37500 },
+    z: { min: -37500, max: 37500 },
+    roll: { min: -95000, max: 5000 },
+    pitch: { min: -30000, max: 30000 },
+    yaw: { min: -7000, max: 7000 },
+  },
+}
+
+export const defaultRotationWorkLimits = {
+  enabled: true,
+  left: {
+    roll: { min: -5, max: 95 },
+    pitch: { min: -30, max: 30 },
+    yaw: { min: -7, max: 7 },
+  },
+  right: {
+    roll: { min: -95, max: 5 },
+    pitch: { min: -30, max: 30 },
+    yaw: { min: -7, max: 7 },
+  },
+}
+
+export const defaultKinematics = {
+  source: 'QSerialTest/config.ini',
+  axisOrder: ['x', 'y', 'z', 'roll', 'pitch', 'yaw'],
+  leftAxisMap: [0, 1, 3, 5, 4, 2],
+  rightAxisMap: [8, 6, 11, 14, 7, 13],
+  leftPhysicalAxis: [0, 1, 3, 5, 4, 2],
+  rightPhysicalAxis: [2, 0, 5, 8, 1, 7],
+  axisUnitSpec: ['mm', 'mm', 'mm', 'deg', 'deg', 'deg'],
+  leftPulsePerUnit: [5000, 5000, 10000, 1666.666667, 2500, 3333.333],
+  rightPulsePerUnit: [5000, 10000, 5000, 1666.666667, 2500, 3333.3333],
+  leftDirectionSign: [-1, 1, -1, 1, -1, -1],
+  rightDirectionSign: [-1, -1, -1, 1, 1, 1],
+  leftSignedPulsePerUnit: [-5000, 5000, -10000, 1666.666667, -2500, -3333.333],
+  rightSignedPulsePerUnit: [-5000, -10000, -5000, 1666.666667, 2500, 3333.3333],
+  syncActionPulseCoeff: true,
+  updatedAt: '2026-04-17T00:00:00',
 }
 
 export const logChannels: LogChannel[] = [
@@ -300,39 +405,43 @@ export const defaultConfig: AppConfig = {
     apiConfirmed: false,
   },
   cameras: {
-    global: 'AR0234 / index 1',
-    globalIdentity: 'USB\\VID_1D6B&PID_0102&MI_00\\6&1E9A8698&0&0000',
-    wristLeft: 'IMX258 / index 2',
-    wristLeftIdentity: 'USB\\VID_0EDC&PID_3080&MI_00\\7&38B4EA25&0&0000',
-    wristRight: 'IMX258 / index 0',
-    wristRightIdentity: 'USB\\VID_0EDC&PID_3080&MI_00\\6&1BBFDB86&0&0000',
+    global: 'IMX335 / index 0',
+    globalIdentity: '20250606105',
+    wristLeft: 'index -1',
+    wristLeftIdentity: '',
+    wristRight: 'index -1',
+    wristRightIdentity: '',
+    microscopeEnabled: false,
+    microscopeIdentity: '',
     previewResolution: '640x480',
     globalResolution: '640x480',
     wristLeftResolution: '640x480',
     wristRightResolution: '640x480',
     fps: 30,
+    tuningDefaultsVersion: 'auto_awb_exposure_20260616',
     tuning: {
       global: {
-        autoExposure: false,
+        autoExposure: true,
         exposure: -5.5,
         gain: 0,
-        autoWhiteBalance: false,
+        autoWhiteBalance: true,
       },
       wrist_left: {
-        autoExposure: false,
+        autoExposure: true,
         exposure: -6,
         gain: 0,
-        autoWhiteBalance: false,
+        autoWhiteBalance: true,
       },
       wrist_right: {
-        autoExposure: false,
+        autoExposure: true,
         exposure: -6,
         gain: 0,
-        autoWhiteBalance: false,
+        autoWhiteBalance: true,
       },
     },
   },
   force: {
+    source: 'hkvl_serial',
     leftIp: 'Dev5/ai0:5',
     rightIp: 'Dev3/ai0:5',
     port: 49152,
@@ -349,6 +458,36 @@ export const defaultConfig: AppConfig = {
     lowpassEnabled: true,
     lowpassCutoffHz: 10,
     swapHands: false,
+    serial: {
+      protocol: 'hkvl_active_v1',
+      leftPort: 'COM15',
+      rightPort: 'COM14',
+      baudrate: 1_000_000,
+      expectedSampleHz: 1000,
+    },
+    axisSign: {
+      left: [1, 1, -1, -1, -1, 1],
+      right: [1, -1, 1, -1, 1, -1],
+    },
+    compliance: {
+      enabled: false,
+      left: {
+        mappingConfirmed: false,
+        matrix: [1, 0, 0, 1],
+        deadbandN: [0, 0],
+        gainUmPerNs: [0, 0],
+        maxStepUm: [0, 0],
+        maxOffsetUm: [0, 0],
+      },
+      right: {
+        mappingConfirmed: false,
+        matrix: [1, 0, 0, 1],
+        deadbandN: [0, 0],
+        gainUmPerNs: [0, 0],
+        maxStepUm: [0, 0],
+        maxOffsetUm: [0, 0],
+      },
+    },
   },
   motion: {
     leftCardNo: 1,
@@ -356,9 +495,10 @@ export const defaultConfig: AppConfig = {
     motionThreadHz: 1000,
     jogStepUm: 50,
     jogStepDeg: 0.05,
-    yawSoftLimitDeg: 60000,
+    yawSoftLimitDeg: 7,
     positionSource: 'dmc_get_position',
-    workOriginStrategyVersion: 'icf_work_origin_20260513',
+    workOriginStrategyVersion: 'icf_work_origin_20260521_rotation_limit_v2',
+    homeReferenceVersion: 'icf_home_reference_20260602_v1',
     origin: {
       valid: true,
       leftValid: true,
@@ -366,15 +506,42 @@ export const defaultConfig: AppConfig = {
       leftPulse: [100000, 0, -35179, 64833, 64839, -2947],
       rightPulse: [-233, -19221, 593101, 4427, -81110, -180],
       updatedAt: 1778586070000,
+      previousValid: false,
+      previousLeftPulse: [0, 0, 0, 0, 0, 0],
+      previousRightPulse: [0, 0, 0, 0, 0, 0],
+      previousUpdatedAt: 0,
     },
-    homeOnStartup: {
-      enabled: false,
-      mode: 'work_origin',
+    homeReference: {
+      valid: true,
+      leftValid: true,
+      rightValid: true,
+      leftAxisConfirmed: [false, false, false, false, false, false],
+      rightAxisConfirmed: [false, false, false, false, false, false],
+      leftAxisInstanceId: ['', '', '', '', '', ''],
+      rightAxisInstanceId: ['', '', '', '', '', ''],
+      leftPulse: [100000, 0, -35179, 64833, 64839, -2947],
+      rightPulse: [-233, -19221, 593101, 4427, -81110, -180],
+      updatedAt: 1778586070000,
     },
+    hardwareHome: {
+      left: { direction: [0,0,0,0,0,0], velocityMode: [1,1,1,1,1,1], mode: [0,0,0,0,0,0], ezCount: [1,1,1,1,1,1], logic: [1,1,1,1,1,1], lowVelocityUi: [300,300,300,0.5,0.5,0.5], highVelocityUi: [1000,1000,1000,2,2,2], accTimeSec: [0.2,0.2,0.2,0.2,0.2,0.2], decTimeSec: [0.2,0.2,0.2,0.2,0.2,0.2], maxSearchUi: [55000,82500,82500,90,90,90] },
+      right: { direction: [0,0,0,0,0,0], velocityMode: [1,1,1,1,1,1], mode: [0,0,0,0,0,0], ezCount: [1,1,1,1,1,1], logic: [1,1,1,1,1,1], lowVelocityUi: [300,300,300,0.5,0.5,0.5], highVelocityUi: [1000,1000,1000,2,2,2], accTimeSec: [0.2,0.2,0.2,0.2,0.2,0.2], decTimeSec: [0.2,0.2,0.2,0.2,0.2,0.2], maxSearchUi: [55000,82500,82500,90,90,90] },
+    },
+    workOriginOffset: {
+      valid: true,
+      leftValid: true,
+      rightValid: true,
+      leftPulseDelta: [0, 0, 0, 0, 0, 0],
+      rightPulseDelta: [0, 0, 0, 0, 0, 0],
+      updatedAt: 1778586070000,
+    },
+    relativeSoftLimits: structuredClone(defaultRelativeSoftLimits),
     leftProfile: structuredClone(defaultMotionProfile),
     rightProfile: structuredClone(defaultMotionProfile),
-    leftSoftLimits: structuredClone(defaultSoftLimits),
-    rightSoftLimits: structuredClone(defaultSoftLimits),
+    leftSoftLimits: structuredClone(defaultLeftSoftLimits),
+    rightSoftLimits: structuredClone(defaultRightSoftLimits),
+    rotationWorkLimits: structuredClone(defaultRotationWorkLimits),
+    kinematics: structuredClone(defaultKinematics),
   },
   gripper: {
     leftPort: 'COM8',
@@ -390,7 +557,8 @@ export const defaultConfig: AppConfig = {
     commandForceLimitN: 8,
     commandSpeed: 10,
     commandTorque: 1,
-    sampleMode: 'dual_worker',
+    icfTargetProtectionEnabled: true,
+    icfTargetMinGapMm: 1.02,
     sampleHz: 30,
     sampleStaleMs: 500,
     sampleEnableOnNegative: true,
@@ -399,13 +567,15 @@ export const defaultConfig: AppConfig = {
   },
   safety: {
     fxyWarnN: 2,
-    fxyStopN: 4,
+    fxyStopN: 30,
     fzWarnN: 3,
-    fzStopN: 5,
+    fzStopN: 30,
     momentWarnNm: 0.02,
-    momentStopNm: 0.04,
-    yawSoftLimitDeg: 60000,
+    momentStopNm: 1,
+    yawSoftLimitDeg: 7,
     watchdogMs: 50,
+    replayTrackingLimitUm: 500,
+    replayTrackingLimitDeg: 1,
   },
   zmq: {
     observationPush: 'tcp://127.0.0.1:8082',
@@ -415,6 +585,7 @@ export const defaultConfig: AppConfig = {
   storage: {
     datasetRoot: '~/.appstation/datasets',
     recordFps: 30,
+    recordForce: false,
     videoCrf: 23,
     pushToHub: false,
   },
@@ -426,7 +597,7 @@ export const defaultConfig: AppConfig = {
     rotationVelocityDegS: 0.5,
   },
   picoVision: {
-    ip: '10.90.132.174',
+    ip: '10.90.129.166',
     adbPort: 5555,
     videoPort: 12345,
     commandPort: 13579,
@@ -436,6 +607,31 @@ export const defaultConfig: AppConfig = {
     cameraSource: 'global',
   },
   teleop: {
+    controlMode: 'incremental_position',
+    nativeLoopHz: 100,
+    nativeTranslationDeadzoneM: 0.002,
+    nativeTranslationFullScaleM: 0.04,
+    nativeRotationDeadzoneDeg: 2,
+    nativeRotationFullScaleDeg: 30,
+    nativeVelocitySmoothingMs: 40,
+    kalmanFilterEnabled: false,
+    kalmanBeta: 0.05,
+    kalmanMinVariance: 1e-12,
+    kalmanMaxVariance: 100,
+    kalmanDtMinSec: 0.001,
+    kalmanDtMaxSec: 0.05,
+    kalmanTranslationPositionVariance: 1e-8,
+    kalmanTranslationVelocityVariance: 1e-4,
+    kalmanTranslationMeasurementVariance: 1e-8,
+    kalmanTranslationProcessPositionVariance: 1e-10,
+    kalmanTranslationProcessVelocityVariance: 1e-8,
+    kalmanRotationPositionVariance: 0.25,
+    kalmanRotationVelocityVariance: 4,
+    kalmanRotationMeasurementVariance: 0.04,
+    kalmanRotationProcessPositionVariance: 1e-4,
+    kalmanRotationProcessVelocityVariance: 1e-3,
+    kalmanTranslationIntentVelocityThreshold: 0.0005,
+    kalmanRotationIntentVelocityThreshold: 0.5,
     coarse: 1,
     medium: 0.35,
     fine: 0.08,
@@ -447,52 +643,81 @@ export const defaultConfig: AppConfig = {
     rightConnected: false,
     leftGravityCompensation: true,
     rightGravityCompensation: true,
-    leftForceFeedback: false,
-    rightForceFeedback: false,
-    strategyVersion: 'icf_omega7_qserialtest_limits_20260513',
-    swapHands: true,
-    leftTranslationScale: 0.3,
-    rightTranslationScale: 0.3,
-    leftRotationScale: 0.1,
-    rightRotationScale: 0.05,
-    leftAxisOutputScale: [0.2, 0.2, 1, 1, 0.5, 0.1],
-    rightAxisOutputScale: [0.2, 0.2, 1, 1, 0.5, 0.1],
+    leftForceFeedback: true,
+    rightForceFeedback: true,
+    leftGravityScale: 0.45,
+    rightGravityScale: 1.0,
+    strategyVersion: 'e2e_omega7_native_v32_card0_yaw_20260804',
+    mappingMode: 'direct',
+    swapHands: false,
+    swapTeleopChannels: true,
+    leftTranslationScale: 1,
+    rightTranslationScale: 1,
+    leftRotationScale: 1,
+    rightRotationScale: 1,
+    homeBeforeStart: true,
+    leftAxisOutputScale: [0.6, 0.5, 0.375, 0.6, 0.08, 0.1],
+    rightAxisOutputScale: [0.6, 0.5, 0.375, 0.6, 0.08, 0.001],
     translationStepUm: 5000,
     rotationStepDeg: 0.2,
     translationStepLimitPulse: 4000,
     rotationStepLimitPulse: 1250,
+    translationPulseDeadband: 2,
+    rotationPulseDeadband: 2,
     translationDeadzone: 0.00002,
-    rotationDeadzone: 0.05,
-    incrementalTranslationMinEffectiveDelta: 0.00005,
-    incrementalTranslationReverseDeadzone: 0.0001,
-    translationStartVelocityUmS: 300,
-    translationMaxVelocityUmS: 4000,
-    rotationStartVelocityDegS: 0.25,
-    rotationMaxVelocityDegS: 3,
+    rotationDeadzone: 0.03,
+    incrementalTranslationMinEffectiveDelta: 0.000025,
+    incrementalTranslationReverseDeadzone: 0.00005,
+    translationStartVelocityUmS: 600,
+    translationMaxVelocityUmS: 8000,
+    rotationStartVelocityDegS: 1,
+    rotationMaxVelocityDegS: 12,
     motionProfileAccSec: 0.05,
     motionProfileDecSec: 0.05,
+    continuousIncrementMode: true,
+    translationInputEpsilon: 0.00002,
+    rotationInputEpsilon: 0.03,
+    translationMinActivePulse: 3,
+    rotationMinActivePulse: 3,
+    continuousMicroConfirmTicks: 0,
+    diagLog: false,
     leftEnabledAxes: [true, true, true, true, true, true],
     rightEnabledAxes: [true, true, true, true, true, true],
-    leftSoftLimitMin: [-200000000, -200000000, -200000000, -200000000, -200000000, -200000000],
-    leftSoftLimitMax: [200000000, 200000000, 200000000, 200000000, 200000000, 200000000],
-    rightSoftLimitMin: [-200000000, -200000000, -200000000, -200000000, -200000000, -200000000],
-    rightSoftLimitMax: [200000000, 200000000, 200000000, 200000000, 200000000, 200000000],
+    softLimitUnitSpec: ['um', 'um', 'um', 'deg', 'deg', 'deg'],
+    leftSoftLimitMin: [-25000, -37500, -37500, -5, -30, -7],
+    leftSoftLimitMax: [25000, 37500, 37500, 95, 30, 7],
+    rightSoftLimitMin: [-25000, -37500, -37500, -95, -30, -7],
+    rightSoftLimitMax: [25000, 37500, 37500, 5, 30, 7],
+    leftImpulseCoeff: [-5000000, -5000000, -10000000, 1667, 2500, -333.3333],
+    rightImpulseCoeff: [-5000000, 10000000, -5000000, 1667, -2500, 3333.333],
+    leftDirectionSign: [1, -1, -1, 1, -1, -1],
+    rightDirectionSign: [1, 1, -1, 1, 1, 1],
+    syncImpulseCoeffFromKinematics: false,
     requireClutch: false,
-    stabilityMode: 'free',
+    stabilityMode: 'off',
     tcpFallbackPort: 12345,
     gripperTeleop: {
-      enabled: false,
+      enabled: true,
       loopHz: 100,
       leftGapMinMm: 0.0,
       leftGapMaxMm: 25.0,
       rightGapMinMm: 0.0,
       rightGapMaxMm: 25.0,
+      leftGapInvert: false,
+      rightGapInvert: false,
       openThreshold: 0.30,
       closeThreshold: 0.70,
-      gripSpeed: 128,
-      gripTorque: 192,
+      gripSpeed: 255,
+      gripTorque: 1,
+      positionDeadbandCounts: 1,
+      minCommandIntervalMs: 20,
+      autoGapCalibration: true,
+      autoGapMinSpanMm: 2.0,
+      autoGapMarginMm: 1.0,
       releaseSpeed: 255,
-      releaseTorque: 64,
+      releaseTorque: 1,
+      leftSourceHand: 'PhysicalLeft',
+      rightSourceHand: 'PhysicalRight',
       objectDetectMargin: 10,
       buttonFallback: true,
       diagLog: false,

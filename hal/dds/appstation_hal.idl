@@ -1,0 +1,63 @@
+/*
+ * 阅读导航 05｜DDS 传输
+ * 职责：定义控制面 DDS 信封与命令请求/应答的线缆数据契约。
+ * 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+ */
+module appstation {
+  struct JsonEnvelope {
+    uint64 stamp_unix_ms;
+    uint64 stamp_monotonic_ms;
+    string source;
+    string payload_json;
+  };
+
+  struct HalCommandRequest {
+    string request_id;
+    uint64 stamp_unix_ms;
+    string name;
+    string payload_json;
+  };
+
+  struct HalCommandReply {
+    string request_id;
+    boolean ok;
+    string result_json;
+    string error;
+  };
+
+  // 固定布局的高频控制状态；诊断文本最多 255 字节并以零结尾。
+  struct TeleopLeaderHandV2 {
+    uint64 flags;
+    double pose[6];
+    double gripper_gap;
+    int64 read_timestamp_ms;
+    char last_read_error[256];
+  };
+  struct TeleopLeaderStateV2 {
+    uint64 stamp_unix_ms;
+    uint64 stamp_monotonic_ms;
+    TeleopLeaderHandV2 hands[2];
+  };
+
+  struct TeleopHardwareTarget {
+    uint64 sequence;
+    uint64 stamp_unix_ms;
+    uint64 stamp_monotonic_ms;
+    long side;
+    double deltas[6];
+    double translation_step_limit_pulse;
+    double rotation_step_limit_pulse;
+    double translation_pulse_deadband;
+    double rotation_pulse_deadband;
+    boolean enabled_axes[6];
+    boolean sync_zero_delta_target;
+    double soft_limit_min[6];
+    double soft_limit_max[6];
+    double translation_velocity_ui_per_sec;
+    double rotation_velocity_ui_per_sec;
+    double translation_start_velocity_ui_per_sec;
+    double rotation_start_velocity_ui_per_sec;
+    double acc_time_sec;
+    double dec_time_sec;
+  };
+};

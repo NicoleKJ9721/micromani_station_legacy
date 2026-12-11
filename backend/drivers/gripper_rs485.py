@@ -1,3 +1,8 @@
+# 阅读导航 04｜后端业务与采集
+# 职责：封装 Jodell DLL 的端口选择、读写和开口换算；保留给驱动测试及独立探测脚本。
+# 先看：GripperResult → Rs485GripperDriver。
+# 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+
 from __future__ import annotations
 
 import ctypes
@@ -7,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import Any
+
+from backend.core.gripper_protection import icf_target_min_gap_mm
 
 
 @dataclass
@@ -41,20 +48,36 @@ class Rs485GripperDriver:
             return GripperResult(False, f"jodellTool.dll load failed: {exc}")
 
         errors: list[str] = []
+        ports: list[dict[str, Any]] = []
         gripper = config["gripper"]
         baudrate = int(gripper.get("baudrate", 115200))
         with self._io_lock:
-            for side, port_key in [
-                ("left", "leftPort"),
-                ("right", "rightPort"),
+            for side, port_key, slave_key in [
+                ("left", "leftPort", "leftSlaveId"),
+                ("right", "rightPort", "rightSlaveId"),
             ]:
                 port = self._port_number(str(gripper.get(port_key)))
+                slave = int(gripper.get(slave_key))
                 ret = self._select_port(dll, port, baudrate)
-                if ret not in {0, 1}:
-                    errors.append(f"{side} COM{port}: serialOperation open ret={ret}")
+                try:
+                    ports.append(
+                        {
+                            "side": side,
+                            "port": f"COM{port}",
+                            "slaveId": slave,
+                            "baudrate": baudrate,
+                            "openRet": ret,
+                            "ok": ret in {0, 1},
+                        }
+                    )
+                    if ret not in {0, 1}:
+                        errors.append(f"{side} COM{port}: serialOperation open ret={ret}")
+                finally:
+                    if ret in {0, 1}:
+                        self._close_port(dll, port, baudrate)
         if errors:
-            return GripperResult(False, "; ".join(errors))
-        return GripperResult(True, "jodell RS485 gripper ports open")
+            return GripperResult(False, "; ".join(errors), details={"ports": ports})
+        return GripperResult(True, "jodell RS485 gripper ports open", details={"ports": ports})
 
     def command(self, config: dict[str, Any], side: str, command: str, target_mm: float | None) -> GripperResult:
         gripper = config["gripper"]
@@ -120,6 +143,7 @@ class Rs485GripperDriver:
                     float(gripper.get("strokeMm", 26)),
                     int(gripper.get("commandSpeed", 10)),
                     int(gripper.get("commandTorque", 1)),
+                    icf_target_min_gap_mm(config),
                 )
                 ret = int(dll.runWithParam(slave, pos, speed, torque))
                 return GripperResult(
@@ -313,15 +337,19 @@ class Rs485GripperDriver:
         stroke_mm: float,
         speed: int = 10,
         torque: int = 1,
+        min_gap_mm: float = 0.0,
     ) -> tuple[int, int, int, float]:
         safe_speed = min(max(int(speed), 1), 255)
         safe_torque = min(max(int(torque), 1), 255)
+        stroke = max(0.001, float(stroke_mm))
+        min_gap = min(max(float(min_gap_mm), 0.0), stroke)
         if command == "open":
-            return 0, safe_speed, safe_torque, stroke_mm
+            return 0, safe_speed, safe_torque, stroke
         if command == "close":
-            return 255, safe_speed, safe_torque, 0.0
+            pos = round((stroke - min_gap) / stroke * 255)
+            return pos, safe_speed, safe_torque, min_gap
         if command == "target":
-            bounded = min(max(float(target_mm if target_mm is not None else 0.0), 0.0), stroke_mm)
-            pos = round((stroke_mm - bounded) / stroke_mm * 255)
+            bounded = min(max(float(target_mm if target_mm is not None else 0.0), min_gap), stroke)
+            pos = round((stroke - bounded) / stroke * 255)
             return pos, safe_speed, safe_torque, bounded
         raise ValueError(f"unsupported gripper command: {command}")

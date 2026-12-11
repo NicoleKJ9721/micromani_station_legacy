@@ -1,3 +1,8 @@
+# 阅读导航 04｜后端业务与采集
+# 职责：聚合运动、主手、相机、夹爪和力状态，生成供 WebSocket 与界面使用的遥测帧。
+# 先看：TelemetryHub。
+# 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+
 from __future__ import annotations
 
 import math
@@ -7,6 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from importlib import import_module
 from typing import Any, Literal
 
+from backend.core.camera_roles import MICROSCOPE_FPS
 from backend.core.config import SettingsService
 from backend.core.schemas import CameraTelemetry, Omega7Telemetry, ProcessStatus, TelemetryFrame
 from backend.services.hardware_service import HardwareService
@@ -17,11 +23,9 @@ class TelemetryHub:
         self,
         settings: SettingsService,
         hardware: HardwareService | None = None,
-        gripper_workers: Any | None = None,
     ) -> None:
         self.settings = settings
         self.hardware = hardware
-        self.gripper_workers = gripper_workers
         self.started = time.monotonic()
         self.tick = 0
         self.axis_offsets = [0.0] * 12
@@ -31,9 +35,14 @@ class TelemetryHub:
             "left": [None] * 6,
             "right": [None] * 6,
         }
+        self.motion_axis_enabled_confirmed: dict[Literal["left", "right"], list[bool]] = {
+            "left": [False] * 6,
+            "right": [False] * 6,
+        }
         self.gripper_positions = [-1.0, -1.0]
         self.estop_active = False
         self.force_tare_active = False
+        self._force_sample_voltage: bool | None = None
         self.force_left = [0.0] * 6
         self.force_right = [0.0] * 6
         self.force_ok = False
@@ -42,11 +51,6 @@ class TelemetryHub:
         self.episode_count = 0
         self.frame_count = 0
         self._last_gripper_sample_at = 0.0
-        # Both grippers share the Jodell DLL's single active COM port, so reading
-        # left then right back-to-back forces an open/close cycle (~140 ms each).
-        # Alternating sides per poll keeps each tick to one port-switch worth of
-        # work and stops user commands from contending with a 280ms sample.
-        self._next_gripper_side = "left"
         self._last_force_sample_at = 0.0
         self._last_camera_sample_at = 0.0
         self._last_frame_at = 0.0
@@ -54,9 +58,22 @@ class TelemetryHub:
         self._hardware_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="telemetry-hardware")
         # 硬件采样放在线程池中，避免慢速 IO 阻塞 WebSocket 发送节奏。
         self._force_future: Future[Any] | None = None
-        self._gripper_future: Future[Any] | None = None
         self._camera_future: Future[Any] | None = None
         self._cached_cameras: list[CameraTelemetry] = self._offline_cameras("checking")
+        self._shutdown = False
+
+    def shutdown(self) -> None:
+        self._shutdown = True
+        for future in (self._force_future, self._camera_future):
+            if future is not None and not future.done():
+                future.cancel()
+        self._hardware_executor.shutdown(wait=True, cancel_futures=True)
+        self._force_future = None
+        self._camera_future = None
+        cameras = getattr(self.hardware, "cameras", None)
+        close_all = getattr(cameras, "close_all", None)
+        if callable(close_all):
+            close_all()
 
     def next_frame(
         self,
@@ -65,8 +82,12 @@ class TelemetryHub:
         motion_estop_active: bool | None = None,
         motion_enabled: dict[str, bool | None] | None = None,
         motion_axis_enabled: dict[str, list[bool | None]] | None = None,
+        motion_axis_enabled_confirmed: dict[str, list[bool]] | None = None,
         omega_hands: list[dict[str, Any]] | None = None,
+        force_state: dict[str, Any] | None = None,
+        native_gripper_status: dict[str, Any] | None = None,
         hal_ok: bool = True,
+        config: dict[str, Any] | None = None,
     ) -> TelemetryFrame:
         # 每一帧都合并 HAL、硬件轮询和测试夹具数据，给前端提供单一遥测快照。
         self.tick += 1
@@ -77,8 +98,9 @@ class TelemetryHub:
             instant_hz = 1.0 / interval
             self._ws_hz = instant_hz if self._ws_hz <= 0 else self._ws_hz * 0.8 + instant_hz * 0.2
         self._last_frame_at = now
-        config = self.settings.get_config()
+        config = config if config is not None else self.settings.get_config()
         real_mode = self._real_hardware_mode(config)
+        force_source = str(config.get("force", {}).get("source", "hkvl_serial")).lower()
         if real_mode:
             if motion_positions is not None and len(motion_positions) == 12:
                 # 真机位置以 HAL 返回值为准，本地 offset 只服务于测试模式。
@@ -93,6 +115,11 @@ class TelemetryHub:
                     "left": list(motion_axis_enabled.get("left", [None] * 6))[:6],
                     "right": list(motion_axis_enabled.get("right", [None] * 6))[:6],
                 }
+            if motion_axis_enabled_confirmed is not None:
+                self.motion_axis_enabled_confirmed = {
+                    "left": [value is True for value in list(motion_axis_enabled_confirmed.get("left", [False] * 6))[:6]],
+                    "right": [value is True for value in list(motion_axis_enabled_confirmed.get("right", [False] * 6))[:6]],
+                }
             joint_positions = list(self.motion_positions)
         else:
             joint_positions = [
@@ -104,16 +131,64 @@ class TelemetryHub:
             self.estop_active = motion_estop_active
         force_left = self._force_values(elapsed, left=True)
         force_right = self._force_values(elapsed, left=False)
-        force_ok = True
-        if self.hardware is not None and real_mode:
-            # 真机传感器用缓存值出帧，采样频率由后台 future 控制。
-            self._refresh_force_values(config, now)
-            self.refresh_gripper_positions(config, now)
-            force_ok = self.force_ok
+        force_status: dict[str, Any] = {
+            "source": force_source,
+            "sides": {
+                "left": {"healthy": self.force_ok},
+                "right": {"healthy": self.force_ok},
+            },
+            "safety": {
+                "latched": self.estop_active,
+                "reason": "manual_emergency_stop" if self.estop_active else "",
+            },
+            "compliance": {"enabled": False},
+        }
+        gripper_status = dict(native_gripper_status) if isinstance(native_gripper_status, dict) else {}
+        native_detail = gripper_status.get("nativeStatus")
+        if isinstance(native_detail, dict):
+            # 动作历史供录制器使用，不随每帧 UI 遥测重复传输；保留原始状态对象。
+            gripper_status["nativeStatus"] = {
+                key: value for key, value in native_detail.items() if key != "actionHistory"
+            }
+        if real_mode and native_gripper_status is not None:
+            self.apply_native_gripper_status(native_gripper_status, now)
+        if real_mode and force_source == "hkvl_serial":
+            self._force_sample_voltage = None
+            if isinstance(force_state, dict):
+                raw_left = force_state.get("left")
+                raw_right = force_state.get("right")
+                if isinstance(raw_left, list) and len(raw_left) == 6:
+                    self.force_left = [float(value) for value in raw_left]
+                if isinstance(raw_right, list) and len(raw_right) == 6:
+                    self.force_right = [float(value) for value in raw_right]
+                force_status = dict(force_state)
+                sides = force_state.get("sides")
+                self.force_ok = bool(
+                    isinstance(sides, dict)
+                    and isinstance(sides.get("left"), dict)
+                    and isinstance(sides.get("right"), dict)
+                    and sides["left"].get("healthy") is True
+                    and sides["right"].get("healthy") is True
+                )
+            else:
+                # DDS 源数据失效后可保留最后数值供诊断，但不能延续上一帧的健康状态。
+                self.force_ok = False
+                force_status["sides"]["left"]["healthy"] = False
+                force_status["sides"]["right"]["healthy"] = False
             force_left = list(self.force_left)
             force_right = list(self.force_right)
-        if real_mode:
-            danger = 1.1 if self.estop_active else 0.0
+        elif self.hardware is not None and real_mode:
+            # 真机传感器用缓存值出帧，采样频率由后台 future 控制。
+            self._refresh_force_values(config, now)
+            force_left = list(self.force_left)
+            force_right = list(self.force_right)
+            force_status["sampleVoltage"] = self._force_sample_voltage
+            force_status["sides"]["left"]["healthy"] = self.force_ok
+            force_status["sides"]["right"]["healthy"] = self.force_ok
+        if real_mode and force_source == "hkvl_serial" and isinstance(force_state, dict):
+            danger = max(0.0, min(1.2, float(force_state.get("dangerIndex", 0.0))))
+        elif real_mode:
+            danger = self._danger_index(force_left, force_right, config)
         else:
             danger = 1.1 if self.estop_active else self._danger_index(force_left, force_right, config)
         if self.recording:
@@ -128,13 +203,19 @@ class TelemetryHub:
                 "left": list(self.motion_axis_enabled["left"]),
                 "right": list(self.motion_axis_enabled["right"]),
             },
+            motionAxisEnabledConfirmed={
+                "left": list(self.motion_axis_enabled_confirmed["left"]),
+                "right": list(self.motion_axis_enabled_confirmed["right"]),
+            },
             forceLeft=force_left,
             forceRight=force_right,
+            forceStatus=force_status,
+            gripperStatus=gripper_status,
             dangerIndex=danger,
             recording=self.recording,
             episodeCount=self.episode_count,
             frameCount=self.frame_count,
-            halOk=hal_ok and force_ok,
+            halOk=hal_ok,
             wsOk=True,
             cameras=self._cameras(elapsed, config),
             teleopHands=self._teleop_hands(elapsed, config, omega_hands, real_mode),
@@ -143,11 +224,18 @@ class TelemetryHub:
             processStatus=self._process_status(elapsed, real_mode),
         )
 
-    def apply_axis_move(self, side: str, axis: str, direction: int, step: float) -> float:
+    def apply_axis_move(
+        self,
+        side: str,
+        axis: str,
+        direction: int,
+        step: float,
+        config: dict[str, Any] | None = None,
+    ) -> float:
         axis_order = ["X", "Y", "Z", "Roll", "Pitch", "Yaw"]
         axis_idx = axis_order.index(axis)
         state_idx = (0 if side == "left" else 6) + axis_idx
-        config = self.settings.get_config()
+        config = config if config is not None else self.settings.get_config()
         limit_key = axis.lower()
         limits_key = "leftSoftLimits" if side == "left" else "rightSoftLimits"
         limits = config["motion"][limits_key][limit_key]
@@ -158,8 +246,14 @@ class TelemetryHub:
         self.axis_offsets[state_idx] = next_offset
         return applied
 
-    def apply_gripper(self, side: str, command: str, target_mm: float | None) -> float:
-        config = self.settings.get_config()
+    def apply_gripper(
+        self,
+        side: str,
+        command: str,
+        target_mm: float | None,
+        config: dict[str, Any] | None = None,
+    ) -> float:
+        config = config if config is not None else self.settings.get_config()
         idx = 0 if side == "left" else 1
         stroke = float(config["gripper"]["strokeMm"])
         if command == "open":
@@ -179,10 +273,11 @@ class TelemetryHub:
         self.axis_offsets = [0.0] * 12
         self.estop_active = False
 
-    def home_side(self, side: str) -> None:
+    def home_side(self, side: str, enabled_axes: list[bool] | None = None) -> None:
         start = 0 if side == "left" else 6
         for idx in range(start, start + 6):
-            self.axis_offsets[idx] = 0.0
+            if enabled_axes is None or enabled_axes[idx - start]:
+                self.axis_offsets[idx] = 0.0
         self.estop_active = False
 
     def set_motion_enabled(self, side: str, enabled: bool | None) -> None:
@@ -197,7 +292,8 @@ class TelemetryHub:
         while len(normalized) < 6:
             normalized.append(None)
         self.motion_axis_enabled[side] = normalized
-        self.motion_enabled[side] = all(value is True for value in normalized)
+        known = [value for value in normalized if value is not None]
+        self.motion_enabled[side] = all(value is True for value in known) if known else None
 
     def emergency_stop(self) -> None:
         self.recording = False
@@ -242,10 +338,10 @@ class TelemetryHub:
         fxy_stop = float(safety["fxyStopN"])
         fz_stop = float(safety["fzStopN"])
         moment_stop = float(safety["momentStopNm"])
-        values = force_left + force_right
-        return min(
-            1.16,
-            max(
+        danger = 0.0
+        for values in (force_left, force_right):
+            danger = max(
+                danger,
                 abs(values[0]) / fxy_stop,
                 abs(values[1]) / fxy_stop,
                 abs(values[2]) / fz_stop,
@@ -253,10 +349,11 @@ class TelemetryHub:
                 abs(values[4]) / moment_stop,
                 abs(values[5]) / moment_stop,
             )
-            * 0.75,
-        )
+        return min(1.2, danger)
 
     def _cameras(self, elapsed: float, config: dict[str, Any]) -> list[CameraTelemetry]:
+        if os.environ.get("APPSTATION_DISABLE_CAMERA_PROBE", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return self._offline_cameras("pending", config)
         if self.hardware is not None and self._real_hardware_mode(config):
             self._refresh_cameras(config, time.monotonic())
             return list(self._cached_cameras)
@@ -285,7 +382,8 @@ class TelemetryHub:
                 frameAgeMs=29 + math.sin(elapsed * 1.5) * 5,
                 health="ok",
             ),
-        ]
+        ] + ([CameraTelemetry(key="microscope", label="显微相机", fps=MICROSCOPE_FPS, timestampSkewMs=0,
+                              frameAgeMs=0, health="ok")] if config.get("cameras", {}).get("microscopeEnabled") else [])
 
     def _teleop_hands(
         self,
@@ -301,7 +399,8 @@ class TelemetryHub:
             for idx, side in enumerate(sides):
                 raw = next(
                     (item for item in omega_hands if isinstance(item, dict) and item.get("side") == side),
-                    omega_hands[idx] if idx < len(omega_hands) and isinstance(omega_hands[idx], dict) else {},
+                    omega_hands[idx] if idx < len(omega_hands) and isinstance(omega_hands[idx], dict)
+                    and "side" not in omega_hands[idx] else {},
                 )
                 logical_connected = bool(config["teleop"].get(f"{side}Connected", False))
                 pose = raw.get("pose") if isinstance(raw, dict) else None
@@ -313,6 +412,7 @@ class TelemetryHub:
                     Omega7Telemetry(
                         side=side,
                         connected=logical_connected and bool(raw.get("connected", False)),
+                        physicalConnected=raw.get("connected") if isinstance(raw.get("connected"), bool) else None,
                         calibrated=logical_connected and bool(raw.get("calibrated", False)),
                         openId=int(raw.get("openId", config["teleop"][f"{side}OpenId"])),
                         deviceId=int(raw.get("deviceId", -1)),
@@ -340,6 +440,7 @@ class TelemetryHub:
             Omega7Telemetry(
                 side="left",
                 connected=left_connected,
+                physicalConnected=True,
                 calibrated=False,
                 openId=int(config["teleop"].get("leftOpenId", 0)),
                 deviceId=0,
@@ -365,6 +466,7 @@ class TelemetryHub:
             Omega7Telemetry(
                 side="right",
                 connected=right_connected,
+                physicalConnected=True,
                 calibrated=False,
                 openId=int(config["teleop"].get("rightOpenId", 1)),
                 deviceId=1,
@@ -511,12 +613,15 @@ class TelemetryHub:
             return 0.0, 0.0
 
     def _refresh_force_values(self, config: dict[str, Any], now: float) -> None:
-        if self.hardware is None:
+        if self.hardware is None or getattr(self, "_shutdown", False):
+            return
+        if str(config.get("force", {}).get("source", "hkvl_serial")).lower() != "nidaq":
             return
         if self._force_future is not None and self._force_future.done():
             try:
                 result = self._force_future.result()
                 self.force_ok = bool(result.ok)
+                self._force_sample_voltage = getattr(result, "sample_voltage", None)
                 self.force_left = [float(value) for value in result.left]
                 self.force_right = [float(value) for value in result.right]
             except Exception:
@@ -529,14 +634,14 @@ class TelemetryHub:
             self._force_future = self._hardware_executor.submit(self.hardware.force.sample, config)
 
     def _refresh_cameras(self, config: dict[str, Any], now: float) -> None:
-        if self.hardware is None:
+        if self.hardware is None or getattr(self, "_shutdown", False):
             return
         if self._camera_future is not None and self._camera_future.done():
             try:
                 result = self._camera_future.result()
                 self._cached_cameras = list(result.cameras)
             except Exception:
-                self._cached_cameras = self._offline_cameras("error")
+                self._cached_cameras = self._offline_cameras("error", config)
             finally:
                 self._camera_future = None
         if self._camera_future is None and now - self._last_camera_sample_at >= 1.0:
@@ -545,75 +650,53 @@ class TelemetryHub:
             self._camera_future = self._hardware_executor.submit(self.hardware.cameras.probe, config)
 
     def refresh_gripper_positions(self, config: dict[str, Any], now: float | None = None) -> None:
-        """从当前采样后端刷新夹爪缓存位置。"""
-        now = time.monotonic() if now is None else now
-        if self.hardware is None:
-            return
-        if self.gripper_workers is not None and self.gripper_workers.is_enabled(config):
-            samples = self.gripper_workers.samples(config)
-            if samples:
-                self.gripper_samples = samples
-            updated = False
-            latest_sample_at = 0.0
-            for side, idx in (("left", 0), ("right", 1)):
-                sample = samples.get(side, {})
-                value = sample.get("positionMm")
-                if value is not None:
-                    self.gripper_positions[idx] = float(value)
-                    updated = True
-                monotonic_ms = sample.get("monotonicMs")
-                if monotonic_ms is not None:
-                    latest_sample_at = max(latest_sample_at, float(monotonic_ms) / 1000.0)
-            if updated:
-                self._last_gripper_sample_at = latest_sample_at or now
-            return
-        if self._gripper_future is not None and self._gripper_future.done():
-            try:
-                positions = self._gripper_future.result()
-                for idx, value in enumerate(positions):
-                    if value is not None:
-                        self.gripper_positions[idx] = float(value)
-                        side = "left" if idx == 0 else "right"
-                        # 直接读取路径也写入统一样本缓存，录制端才能判断夹爪数据是否过期。
-                        self.gripper_samples[side] = {
-                            "ok": True,
-                            "positionMm": float(value),
-                            "sampleHz": 1.0,
-                            "ageMs": 0.0,
-                            "tsMs": int(time.time() * 1000),
-                            "monotonicMs": int(now * 1000),
-                            "message": "direct gripper sample",
-                        }
-                        self._last_gripper_sample_at = now
-            except Exception:
-                pass
-            finally:
-                self._gripper_future = None
-        if self._gripper_future is None and now - self._last_gripper_sample_at >= 1.0:
-            # 夹爪位置变化较慢，低频采样足够支撑状态面板。
-            self._last_gripper_sample_at = now
-            self._gripper_future = self._hardware_executor.submit(self._sample_gripper_positions, config)
+        """HAL-native status is the only real gripper position source."""
+        _ = (config, now)
 
     def _refresh_gripper_positions(self, config: dict[str, Any], now: float) -> None:
         self.refresh_gripper_positions(config, now)
 
-    def _sample_gripper_positions(self, config: dict[str, Any]) -> list[float | None]:
-        if self.hardware is None:
-            return [None, None]
+    def apply_native_gripper_status(self, status: dict[str, Any], now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        raw_positions = status.get("positionMm")
+        sides = status.get("sides")
+        updated = False
+        for side, idx in (("left", 0), ("right", 1)):
+            value: Any = None
+            if isinstance(raw_positions, dict):
+                value = raw_positions.get(side)
+            if value is None and isinstance(sides, dict):
+                detail = sides.get(side)
+                if isinstance(detail, dict):
+                    value = detail.get("positionMm")
+            if value is None:
+                continue
+            try:
+                position_mm = float(value)
+            except (TypeError, ValueError):
+                continue
+            self.gripper_positions[idx] = position_mm
+            detail = sides.get(side, {}) if isinstance(sides, dict) else {}
+            self.gripper_samples[side] = {
+                "ok": detail.get("ok") if isinstance(detail, dict) else None,
+                "positionMm": position_mm,
+                "targetMm": detail.get("targetMm") if isinstance(detail, dict) else None,
+                "sampleHz": 0.0,
+                "ageMs": 0.0,
+                "tsMs": int(time.time() * 1000),
+                "monotonicMs": int(now * 1000),
+                "message": str(detail.get("message", "") or "") if isinstance(detail, dict) else "",
+            }
+            updated = True
+        if updated:
+            self._last_gripper_sample_at = now
+
         # Read only one side per cycle — the Jodell DLL keeps a single COM port
         # active and switching costs ~140ms, which would otherwise block user
         # gripper commands behind the periodic sampling.
-        side = self._next_gripper_side
-        result = self.hardware.gripper.position(config, side)
-        positions: list[float | None] = [None, None]
-        if result.ok:
-            positions[0 if side == "left" else 1] = result.position_mm
         # Toggle for the next cycle so each gripper still gets a fresh reading
         # roughly every 2× the gripper sample period (default 1s -> 2s/side).
-        self._next_gripper_side = "right" if side == "left" else "left"
-        return positions
-
-    def _offline_cameras(self, health: Literal["ok", "warn", "error", "checking", "pending"]) -> list[CameraTelemetry]:
+    def _offline_cameras(self, health: Literal["ok", "warn", "error", "checking", "pending"], config: dict[str, Any] | None = None) -> list[CameraTelemetry]:
         return [
             CameraTelemetry(
                 key="global",
@@ -639,4 +722,5 @@ class TelemetryHub:
                 frameAgeMs=9999,
                 health=health,
             ),
-        ]
+        ] + ([CameraTelemetry(key="microscope", label="显微相机", fps=0, timestampSkewMs=0,
+                              frameAgeMs=9999, health=health)] if (config or {}).get("cameras", {}).get("microscopeEnabled") else [])

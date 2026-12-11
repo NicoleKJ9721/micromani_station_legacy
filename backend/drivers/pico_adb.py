@@ -1,7 +1,13 @@
+# 阅读导航 04｜后端业务与采集
+# 职责：通过 ADB 或参考脚本检查、连接 PICO，并管理视觉串流命令。
+# 先看：PicoResult → PicoAdbDriver。
+# 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+
 from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,25 +70,43 @@ class PicoAdbDriver:
             }
         )
         try:
-            result = subprocess.run(
-                args,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-                env=env,
-            )
+            # A batch file can leave a child holding stdout/stderr open after timeout.
+            # Files avoid waiting for inherited pipe handles when the parent is killed.
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stdout_file, \
+                    tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr_file:
+                result = subprocess.run(
+                    args,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    timeout=timeout,
+                    check=False,
+                    env=env,
+                )
+                stdout_file.seek(0)
+                stderr_file.seek(0)
+                stdout = stdout_file.read()
+                stderr = stderr_file.read()
         except FileNotFoundError:
             return PicoResult(False, f"executable not found: {args[0]}")
         except subprocess.TimeoutExpired:
             return PicoResult(False, f"adb command timed out: {' '.join(args)}")
-        return PicoResult(result.returncode == 0, " ".join(args), result.stdout, result.stderr)
+        message = " ".join(args)
+        if result.returncode == 0 and self._adb_output_has_offline_device(stdout, stderr):
+            return PicoResult(False, f"{message} (device offline)", stdout, stderr)
+        return PicoResult(result.returncode == 0, message, stdout, stderr)
 
     def _endpoint(self, config: dict[str, Any]) -> str:
         pico = config["picoVision"]
         return f"{pico['ip']}:{pico['adbPort']}"
+
+    def _adb_output_has_offline_device(self, stdout: str, stderr: str) -> bool:
+        if "device offline" in f"{stdout}\n{stderr}".lower():
+            return True
+        for line in stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].lower() == "offline":
+                return True
+        return False
 
     def _script(self, config: dict[str, Any], name: str) -> Path | None:
         pico = config["picoVision"]

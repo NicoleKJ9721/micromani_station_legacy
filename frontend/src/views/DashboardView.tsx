@@ -1,29 +1,33 @@
-import { Space, Tag, Typography } from 'antd'
+/*
+ * 阅读导航 01｜入口与界面
+ * 职责：组合平台、双臂和硬件状态概览，提供设备与设置导航。
+ * 先看：diagnosticState → cameraByKey → forceMagnitude → stateText。
+ * 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+ */
 import { Bot, Camera, Cpu, Gamepad2, Hand, MapPinned, RadioTower, ShieldCheck, Waves } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { CameraPreview } from '../components/CameraPreview'
 import { AxisGroupChart, ForceChart } from '../components/Charts'
+import { forceChannelLevel, forceChannelLimits, forceFeedbackLive, forceSampleReady, formatForceReadout, isForceVoltage, reportedForceDanger } from '../forceDisplay'
 import { MetricPill } from '../components/MetricPill'
-import { armHardwareSpecs } from '../data'
+import { UiSpace, UiTag, UiText } from '../components/ui'
+import { armHardwareSpecs, forceChannels, forceSensorModelLabel, hardwareSideForOperatorSide } from '../data'
+import { numberArrayEqual, useFrameField } from '../stores/frameSelectors'
 import { useTelemetryStore } from '../stores/telemetry'
-import type { CameraTelemetry, ConnectionState, DiagnosticItem, TelemetryFrame, TelemetrySample } from '../types'
+import { teleopHandState, teleopHandValue, teleopPairState, teleopPairValue } from '../teleopStatus'
+import type { ConnectionState, DiagnosticItem, TelemetryFrame, TelemetrySample } from '../types'
 
 const semanticAxes = ['X', 'Y', 'Z', 'Roll', 'Pitch', 'Yaw']
-const forceChannels = ['Fx', 'Fy', 'Fz', 'Mx', 'My', 'Mz']
-
+/** 计算对应的业务值或展示值。 */
 function diagnosticState(diagnostics: DiagnosticItem[], key: string): ConnectionState {
   return diagnostics.find((item) => item.key === key)?.status ?? 'pending'
 }
-
-function cameraByKey(cameras: CameraTelemetry[], key: CameraTelemetry['key']) {
-  return cameras.find((camera) => camera.key === key)
-}
-
+/** 计算对应的业务值或展示值。 */
 function forceMagnitude(values: number[]) {
   return Math.sqrt(values.slice(0, 3).reduce((sum, value) => sum + value * value, 0))
 }
-
+/** 格式化对应数值用于界面展示。 */
 function stateText(state: ConnectionState) {
   if (state === 'ok') return '正常'
   if (state === 'warn') return '注意'
@@ -31,23 +35,19 @@ function stateText(state: ConnectionState) {
   if (state === 'checking') return '检查中'
   return '待确认'
 }
-
-function stateTone(state: ConnectionState) {
+/** 格式化对应数值用于界面展示。 */
+function stateTone(state: ConnectionState): 'success' | 'warning' | 'error' | 'processing' | 'muted' {
   if (state === 'ok') return 'success'
   if (state === 'warn') return 'warning'
   if (state === 'error') return 'error'
   if (state === 'checking') return 'processing'
-  return 'default'
+  return 'muted'
 }
-
+/** 格式化对应数值用于界面展示。 */
 function formatAxisValue(value: number, index: number) {
   return index < 3 ? `${value.toFixed(1)} µm` : `${value.toFixed(2)}°`
 }
-
-function formatForceValue(value: number, index: number) {
-  return index < 3 ? `${(value * 1000).toFixed(0)}` : `${(value * 1000).toFixed(1)}`
-}
-
+/** 格式化对应数值用于界面展示。 */
 function formatGripperValue(value: number | undefined) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? `${value.toFixed(1)}mm` : '不可用'
 }
@@ -58,10 +58,10 @@ const axisReadoutGroups = [
 ]
 
 const forceReadoutGroups = [
-  { key: 'force', label: '力 · mN', channels: forceChannels.slice(0, 3), start: 0 },
-  { key: 'moment', label: '力矩 · mN·m', channels: forceChannels.slice(3, 6), start: 3 },
+  { key: 'force', label: '力', channels: forceChannels.slice(0, 3), start: 0 },
+  { key: 'moment', label: '力矩', channels: forceChannels.slice(3, 6), start: 3 },
 ]
-
+/** 渲染当前界面单元，并连接所需数据。 */
 function HardwareStatusButton({
   label,
   state,
@@ -81,14 +81,14 @@ function HardwareStatusButton({
     <button className={`hardware-status-button hardware-status-${state}`} type="button" onClick={onClick}>
       <span className="hardware-status-button-head">
         <span>{icon}{label}</span>
-        <Tag>{stateText(state)}</Tag>
+        <UiTag>{stateText(state)}</UiTag>
       </span>
       <b>{value}</b>
       <small>{detail}</small>
     </button>
   )
 }
-
+/** 渲染当前界面单元，并连接所需数据。 */
 function DeviceChip({
   label,
   state,
@@ -110,31 +110,38 @@ function DeviceChip({
     </button>
   )
 }
-
-function GlobalHardwarePanel({
-  frame,
-  diagnostics,
-}: {
-  frame: TelemetryFrame
-  diagnostics: DiagnosticItem[]
-}) {
+/** 渲染当前界面单元，并连接所需数据。 */
+function GlobalHardwarePanel({ diagnostics }: { diagnostics: DiagnosticItem[] }) {
   const navigate = useNavigate()
-  const globalCamera = cameraByKey(frame.cameras, 'global')
-  const omegaState = diagnosticState(diagnostics, 'omega7')
-  const halState: ConnectionState = frame.halOk ? 'ok' : 'error'
-  const safetyState: ConnectionState = frame.dangerIndex > 0.85 ? 'error' : frame.dangerIndex > 0.6 ? 'warn' : 'ok'
-  const go = (hash: string) => navigate(`/settings#${hash}`)
+  const halOk = useTelemetryStore((state) => state.frame.halOk)
+  const dangerIndex = useTelemetryStore(reportedForceDanger)
+  const wsHz = useTelemetryStore((state) => state.frame.resource.wsHz)
+  const forceStatus = useTelemetryStore((state) => state.frame.forceStatus)
+  const globalCamera = useTelemetryStore((state) => state.frame.cameras.find((camera) => camera.key === 'global'))
+  const teleopHands = useTelemetryStore((state) => state.frame.teleopHands)
+  const omegaState = teleopPairState({ teleopHands } as TelemetryFrame, diagnostics)
+  const live = useTelemetryStore(forceFeedbackLive)
+  const wsLive = useTelemetryStore((state) => state.telemetryLink.state === 'live' && state.frame.wsOk)
+  const pico = useTelemetryStore((state) => state.picoConnection)
+  const halState: ConnectionState = !wsLive ? 'pending' : halOk ? 'ok' : 'error'
+  const requested = useTelemetryStore((state) => state.controlSafety.emergencyRequested)
+  const safetyLatched = Boolean(forceStatus?.safety?.latched)
+  const safetyKnown = dangerIndex !== null
+  const safetyState: ConnectionState = safetyLatched || requested ? 'error' : !safetyKnown ? 'pending' : dangerIndex >= 1 ? 'error' : dangerIndex > 0.7 ? 'warn' : 'ok'
+  const safetyText = safetyLatched ? (live ? '安全锁存' : '上次反馈已锁存') : requested ? '已请求急停' : safetyKnown ? dangerIndex.toFixed(2) : '不可用'
+ /** 描述当前方法的功能边界。 */
+ const go = (hash: string) => navigate(`/settings#${hash}`)
 
   return (
     <section className="hardware-panel global-hardware-panel">
       <div className="hardware-section-title">
         <span><ShieldCheck size={17} />全局硬件状态</span>
-        <Space size={6} wrap>
+        <UiSpace size={6} wrap>
           <MetricPill state={halState} label="HAL" />
           <MetricPill state={globalCamera?.health ?? 'pending'} label="全局相机" />
           <MetricPill state={omegaState} label="主手" />
-          <MetricPill state={safetyState} label={`Safety ${frame.dangerIndex.toFixed(2)}`} />
-        </Space>
+          <MetricPill state={safetyState} label={`Safety ${safetyText}`} />
+        </UiSpace>
       </div>
       <div className="global-hardware-layout">
         {globalCamera && <CameraPreview camera={globalCamera} compact onClick={() => go('camera-global')} />}
@@ -143,14 +150,14 @@ function GlobalHardwarePanel({
             label="HAL 通信"
             state={halState}
             value="HalServer.exe"
-            detail={`运动状态 ${frame.resource.wsHz}Hz，硬件急停状态可读`}
+            detail={live ? `运动状态 ${wsHz}Hz` : '等待实时硬件反馈'}
             icon={<RadioTower size={15} />}
             onClick={() => go('hal')}
           />
           <HardwareStatusButton
             label="PICO-4 视觉"
-            state="pending"
-            value="视频推流待连接"
+            state={pico.state}
+            value={pico.message}
             detail="ADB 与 TCP 视频链路配置放到设置页"
             icon={<Camera size={15} />}
             onClick={() => go('teleop')}
@@ -158,7 +165,7 @@ function GlobalHardwarePanel({
           <HardwareStatusButton
             label="双 Omega.7 主手"
             state={omegaState}
-            value="左右主手枚举"
+            value={teleopPairValue({ teleopHands } as TelemetryFrame)}
             detail="Force Dimension SDK / USB 设备状态"
             icon={<Gamepad2 size={15} />}
             onClick={() => go('teleop-left')}
@@ -166,7 +173,7 @@ function GlobalHardwarePanel({
           <HardwareStatusButton
             label="安全链路"
             state={safetyState}
-            value={`danger_index ${frame.dangerIndex.toFixed(2)}`}
+            value={safetyKnown && !safetyLatched && !requested ? `danger_index ${safetyText}` : safetyText}
             detail="外部急停、软限位和力觉保护汇总"
             icon={<ShieldCheck size={15} />}
             onClick={() => go('safety')}
@@ -176,58 +183,82 @@ function GlobalHardwarePanel({
     </section>
   )
 }
-
+/** 渲染当前界面单元，并连接所需数据。 */
 function ArmHardwarePanel({
   side,
-  frame,
   history,
   diagnostics,
 }: {
   side: 'left' | 'right'
-  frame: TelemetryFrame
   history: TelemetrySample[]
   diagnostics: DiagnosticItem[]
 }) {
   const navigate = useNavigate()
-  const isLeft = side === 'left'
-  const sideSpec = armHardwareSpecs[side]
-  const label = isLeft ? '左机械臂' : '右机械臂'
+  const forceSource = useTelemetryStore((state) => state.frame.forceStatus?.source ?? state.config.force.source)
+  const voltage = useTelemetryStore((state) => isForceVoltage(state.config.force, state.frame.forceStatus))
+  const live = useTelemetryStore(forceFeedbackLive)
+  const safety = useTelemetryStore((state) => state.config.safety)
+  const halOk = useTelemetryStore((state) => state.frame.halOk)
+  const dangerIndex = useTelemetryStore(reportedForceDanger)
+  const requested = useTelemetryStore((state) => state.controlSafety.emergencyRequested)
+  const forceStatus = useTelemetryStore((state) => state.frame.forceStatus)
+  const teleopHands = useTelemetryStore((state) => state.frame.teleopHands)
+  const forceLeft = useFrameField((frame) => frame.forceLeft, numberArrayEqual)
+  const forceRight = useFrameField((frame) => frame.forceRight, numberArrayEqual)
+  const jointPositions = useFrameField((frame) => frame.jointPositions, numberArrayEqual)
+  const gripperPositions = useFrameField((frame) => frame.gripperPositions, numberArrayEqual)
+  const wristCamera = useTelemetryStore((state) =>
+    state.frame.cameras.find((camera) => camera.key === (side === 'left' ? 'wrist_right' : 'wrist_left')),
+  )
+  const hardwareSide = hardwareSideForOperatorSide(side)
+  const isHardwareLeft = hardwareSide === 'left'
+  const sideSpec = armHardwareSpecs[hardwareSide]
+  const label = isHardwareLeft ? '左机械臂' : '右机械臂'
   const cardNo = `Card ${sideSpec.cardNo}`
   const axisOrder = sideSpec.axisOrder.join(' / ')
   const axisOffset = sideSpec.stateOffset
-  const wristCamera = cameraByKey(frame.cameras, isLeft ? 'wrist_left' : 'wrist_right')
-  const forceValues = isLeft ? frame.forceLeft : frame.forceRight
-  const forceState = diagnosticState(diagnostics, isLeft ? 'ati-left' : 'ati-right')
+  const forceValues = isHardwareLeft ? forceLeft : forceRight
+  const forceState = diagnosticState(diagnostics, isHardwareLeft ? 'ati-left' : 'ati-right')
   const gripperState = diagnosticState(diagnostics, 'gripper')
-  const teleopState = diagnosticState(diagnostics, 'omega7')
-  const motionState: ConnectionState = frame.halOk ? 'ok' : 'error'
+  const teleopState = teleopHandState({ teleopHands } as TelemetryFrame, diagnostics, side)
+  const motionState: ConnectionState = halOk ? 'ok' : 'error'
+  const forceReady = live && forceSampleReady(forceStatus, hardwareSide)
   const forceNorm = forceMagnitude(forceValues)
-  const safetyState: ConnectionState = forceNorm > 2.5 || frame.dangerIndex > 0.65 ? 'warn' : 'ok'
-  const gripperValue = formatGripperValue(frame.gripperPositions[isLeft ? 0 : 1])
-  const go = (hash: string) => navigate(`/settings#${hash}`)
+  const levels = forceValues.map((value, axis) => forceChannelLevel(value, forceChannelLimits(safety, axis)))
+  const safetyState: ConnectionState = requested || forceStatus?.safety?.latched ? 'error'
+    : !forceReady || voltage ? 'pending'
+    : levels.includes('error') || (dangerIndex !== null && dangerIndex >= 1) ? 'error'
+    : levels.includes('warn') || (dangerIndex !== null && dangerIndex > 0.7) ? 'warn' : dangerIndex === null || levels.includes('pending') ? 'pending' : 'ok'
+  const gripperValue = formatGripperValue(gripperPositions[isHardwareLeft ? 0 : 1])
+  const forceModel = forceSensorModelLabel(forceSource)
+  const forceUnit = voltage ? 'V' : 'mN'
+ /** 描述当前方法的功能边界。 */
+ const go = (hash: string) => navigate(`/settings#${hash}`)
 
   return (
     <section className="hardware-panel arm-hardware-panel">
       <div className="hardware-section-title">
         <span><Bot size={17} />{label}</span>
-        <Space size={6} wrap>
-          <Tag color={stateTone(motionState)}>运动控制卡 {cardNo}</Tag>
-          <MetricPill state={forceState} label="Nano-17" />
+        <UiSpace size={6} wrap>
+          <UiTag tone={stateTone(motionState)}>运动控制卡 {cardNo}</UiTag>
+          {/* 型号用中性色，力传感器状态由圆点和单独的状态标签表达。 */}
+          <UiTag className="metric-pill" tone="muted"><span className={`status-dot status-dot-${forceState}`} />{forceModel}</UiTag>
+          {forceState !== 'ok' && <UiTag tone={stateTone(forceState)}>{stateText(forceState)}</UiTag>}
           <MetricPill state={safetyState} label="安全" />
-        </Space>
+        </UiSpace>
       </div>
 
       <div className="device-chip-row">
-        <DeviceChip label="运动控制卡" state={motionState} value={cardNo} icon={<Cpu size={14} />} onClick={() => go(isLeft ? 'motion-left' : 'motion-right')} />
-        <DeviceChip label="物理轴号" state={motionState} value={axisOrder} icon={<MapPinned size={14} />} onClick={() => go(isLeft ? 'motion-left' : 'motion-right')} />
-        <DeviceChip label="Nano-17" state={forceState} value="mN" icon={<Waves size={14} />} onClick={() => go(isLeft ? 'force-left' : 'force-right')} />
-        <DeviceChip label="夹爪" state={gripperState} value={gripperValue} icon={<Hand size={14} />} onClick={() => go(isLeft ? 'gripper-left' : 'gripper-right')} />
-        <DeviceChip label="主手" state={teleopState} value={isLeft ? '左 Omega.7' : '右 Omega.7'} icon={<Gamepad2 size={14} />} onClick={() => go(isLeft ? 'teleop-left' : 'teleop-right')} />
+        <DeviceChip label="运动控制卡" state={motionState} value={cardNo} icon={<Cpu size={14} />} onClick={() => go(side === 'left' ? 'motion-left' : 'motion-right')} />
+        <DeviceChip label="物理轴号" state={motionState} value={axisOrder} icon={<MapPinned size={14} />} onClick={() => go(side === 'left' ? 'motion-left' : 'motion-right')} />
+        <DeviceChip label={forceModel} state={forceState} value={forceUnit} icon={<Waves size={14} />} onClick={() => go(side === 'left' ? 'force-left' : 'force-right')} />
+        <DeviceChip label="夹爪" state={gripperState} value={gripperValue} icon={<Hand size={14} />} onClick={() => go(side === 'left' ? 'gripper-left' : 'gripper-right')} />
+        <DeviceChip label="主手" state={teleopState} value={teleopHandValue({ teleopHands } as TelemetryFrame, side)} icon={<Gamepad2 size={14} />} onClick={() => go(side === 'left' ? 'teleop-left' : 'teleop-right')} />
       </div>
 
       <div className="arm-hardware-layout">
         <div className="arm-camera-block">
-          {wristCamera && <CameraPreview camera={wristCamera} compact onClick={() => go(isLeft ? 'camera-left' : 'camera-right')} />}
+          {wristCamera && <CameraPreview camera={wristCamera} compact onClick={() => go(side === 'left' ? 'camera-left' : 'camera-right')} />}
         </div>
         <div className="arm-axis-monitor">
           <div className="axis-readout-compact">
@@ -239,7 +270,7 @@ function ArmHardwarePanel({
                   return (
                     <span key={axis}>
                       <b>{axis}</b>
-                      <em>{formatAxisValue(frame.jointPositions[axisOffset + axisIndex], axisIndex)}</em>
+                      <em>{formatAxisValue(jointPositions[axisOffset + axisIndex], axisIndex)}</em>
                     </span>
                   )
                 })}
@@ -247,61 +278,58 @@ function ArmHardwarePanel({
             ))}
           </div>
           <div className="axis-chart-pair">
-            <button className="axis-chart-card" type="button" onClick={() => go(isLeft ? 'motion-left' : 'motion-right')}>
-              <Typography.Text strong>平移轴位置 · µm</Typography.Text>
-              <AxisGroupChart history={history} side={side} group="translation" />
+            <button className="axis-chart-card" type="button" onClick={() => go(side === 'left' ? 'motion-left' : 'motion-right')}>
+              <UiText strong>平移轴位置 · µm</UiText>
+              <AxisGroupChart history={history} side={hardwareSide} group="translation" />
             </button>
-            <button className="axis-chart-card" type="button" onClick={() => go(isLeft ? 'motion-left' : 'motion-right')}>
-              <Typography.Text strong>旋转轴角度 · °</Typography.Text>
-              <AxisGroupChart history={history} side={side} group="rotation" />
+            <button className="axis-chart-card" type="button" onClick={() => go(side === 'left' ? 'motion-left' : 'motion-right')}>
+              <UiText strong>旋转轴角度 · °</UiText>
+              <AxisGroupChart history={history} side={hardwareSide} group="rotation" />
             </button>
           </div>
         </div>
       </div>
 
       <div className="arm-force-layout">
-        <button className="force-chart-card" type="button" onClick={() => go(isLeft ? 'force-left' : 'force-right')}>
-          <Typography.Text strong>Nano-17 六维力觉 · mN</Typography.Text>
-          <ForceChart history={history} side={side} height={116} />
+        <button className="force-chart-card" type="button" onClick={() => go(side === 'left' ? 'force-left' : 'force-right')}>
+          <UiText strong>{forceModel} {voltage ? '未标定电压' : '六维力觉'}</UiText>
+          <ForceChart history={history} side={hardwareSide} height={116} voltage={voltage} />
         </button>
         <div className="force-summary-card">
-          <b>|F| {(forceNorm * 1000).toFixed(0)} mN</b>
+          <b>{!forceReady ? '力觉反馈不可用' : voltage ? '未标定 · V' : `|F| ${(forceNorm * 1000).toFixed(0)} mN`}</b>
           <div className="force-readout-compact force-readout-grouped">
             {forceReadoutGroups.map((group) => (
               <div className="force-readout-column" key={group.key}>
-                <small>{group.label}</small>
+                <small>{voltage ? '电压 · V' : `${group.label} · ${group.start === 0 ? 'mN' : 'mN·m'}`}</small>
                 {group.channels.map((channel, groupIndex) => {
                   const channelIndex = group.start + groupIndex
                   return (
                     <span key={channel}>
                       <b>{channel}</b>
-                      <em>{formatForceValue(forceValues[channelIndex], channelIndex)}</em>
+                      <em>{forceReady ? formatForceReadout(forceValues[channelIndex], channelIndex, voltage) : '—'}</em>
                     </span>
                   )
                 })}
               </div>
             ))}
           </div>
-          <span>Fx/Fy/Fz: mN</span>
-          <span>Mx/My/Mz: mN·m</span>
-          <Tag color={stateTone(forceState)}>{stateText(forceState)}</Tag>
+          <UiTag tone={stateTone(forceState)}>{stateText(forceState)}</UiTag>
         </div>
       </div>
     </section>
   )
 }
-
+/** 渲染当前界面单元，并连接所需数据。 */
 export function DashboardView() {
-  const frame = useTelemetryStore((state) => state.frame)
   const history = useTelemetryStore((state) => state.history)
   const diagnostics = useTelemetryStore((state) => state.diagnostics)
 
   return (
     <div className="view-stack hardware-dashboard-page">
-      <GlobalHardwarePanel frame={frame} diagnostics={diagnostics} />
+      <GlobalHardwarePanel diagnostics={diagnostics} />
       <section className="arm-hardware-grid">
-        <ArmHardwarePanel side="left" frame={frame} history={history} diagnostics={diagnostics} />
-        <ArmHardwarePanel side="right" frame={frame} history={history} diagnostics={diagnostics} />
+        <ArmHardwarePanel side="right" history={history} diagnostics={diagnostics} />
+        <ArmHardwarePanel side="left" history={history} diagnostics={diagnostics} />
       </section>
     </div>
   )

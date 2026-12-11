@@ -1,8 +1,13 @@
+# 阅读导航 03｜后端契约与配置
+# 职责：定义 API 请求、响应、配置及遥测的 Pydantic 模型，是前后端字段契约的后端入口。
+# 先看：ApiEnvelope → ErrorEnvelope → LogEntry → ProcessStatus。
+# 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
+
 from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ConnectionState = Literal["ok", "warn", "error", "checking", "pending"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -19,6 +24,18 @@ LogChannel = Literal[
 ]
 SnapshotScope = Literal["all", "motion-left", "motion-right"]
 ManualSide = Literal["left", "right"]
+
+
+def _default_motion_enabled() -> dict[ManualSide, bool | None]:
+    return {"left": None, "right": None}
+
+
+def _default_motion_axis_enabled() -> dict[ManualSide, list[bool | None]]:
+    return {"left": [None] * 6, "right": [None] * 6}
+
+
+def _default_motion_axis_enabled_confirmed() -> dict[ManualSide, list[bool]]:
+    return {"left": [False] * 6, "right": [False] * 6}
 ManualAxis = Literal["X", "Y", "Z", "Roll", "Pitch", "Yaw"]
 ManualSpeedMode = Literal["fine", "medium", "coarse"]
 ManualGripperCommand = Literal["enable", "disable", "open", "close", "home", "target", "stop"]
@@ -56,17 +73,20 @@ class ProcessStatus(BaseModel):
 
 
 class CameraTelemetry(BaseModel):
-    key: Literal["global", "wrist_left", "wrist_right"]
+    key: Literal["global", "wrist_left", "wrist_right", "microscope"]
     label: str
     fps: float
     timestampSkewMs: float
     frameAgeMs: float
     health: ConnectionState
+    backend: str | None = None
+    workerActive: bool | None = None
 
 
 class Omega7Telemetry(BaseModel):
     side: Literal["left", "right"]
     connected: bool
+    physicalConnected: bool | None = None
     calibrated: bool
     openId: int
     deviceId: int
@@ -87,13 +107,18 @@ class TelemetryFrame(BaseModel):
     jointPositions: list[float] = Field(min_length=12, max_length=12)
     gripperPositions: list[float] = Field(min_length=2, max_length=2)
     motionEnabled: dict[Literal["left", "right"], bool | None] = Field(
-        default_factory=lambda: {"left": None, "right": None}
+        default_factory=_default_motion_enabled
     )
     motionAxisEnabled: dict[Literal["left", "right"], list[bool | None]] = Field(
-        default_factory=lambda: {"left": [None] * 6, "right": [None] * 6}
+        default_factory=_default_motion_axis_enabled
+    )
+    motionAxisEnabledConfirmed: dict[Literal["left", "right"], list[bool]] = Field(
+        default_factory=_default_motion_axis_enabled_confirmed
     )
     forceLeft: list[float] = Field(min_length=6, max_length=6)
     forceRight: list[float] = Field(min_length=6, max_length=6)
+    forceStatus: dict[str, Any] = Field(default_factory=dict)
+    gripperStatus: dict[str, Any] = Field(default_factory=dict)
     dangerIndex: float
     recording: bool
     episodeCount: int
@@ -173,11 +198,28 @@ class SnapshotCreateRequest(BaseModel):
     config: dict[str, Any] | MotionCardSnapshotConfig | None = None
 
 
+class HardwareHomeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    axes: list[ManualAxis] = Field(min_length=1, max_length=6)
+
+    @field_validator("axes")
+    @classmethod
+    def unique_axes(cls, axes: list[ManualAxis]) -> list[ManualAxis]:
+        if len(set(axes)) != len(axes):
+            raise ValueError("hardware home axes must be unique")
+        return axes
+
+
+class WorkOriginReturnRequest(HardwareHomeRequest):
+    axes: list[ManualAxis] = Field(default_factory=lambda: ["X", "Y", "Z", "Roll", "Pitch", "Yaw"], min_length=1, max_length=6)
+    confirmUnchangedCounts: str | None = Field(default=None, min_length=1, max_length=64)
+
+
 class ManualAxisMoveRequest(BaseModel):
     side: ManualSide
     axis: ManualAxis
     direction: Literal[-1, 1]
-    step: float
+    step: float = Field(allow_inf_nan=False, ge=0)
     speedMode: ManualSpeedMode
 
 
