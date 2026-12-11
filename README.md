@@ -1,5 +1,6 @@
 # MicroMani / AppStation
 
+V20261211版本
 本项目由 React 操作界面、Python FastAPI 后端和 Windows C++ HAL 组成，支持微操作硬件控制、Omega.7 遥操作、力监测与 LeRobot 数据录制。
 
 本仓库维护项目源码、测试、脚本和文档。真实硬件控制通过 DDS 连接 HAL；HAL 的 HTTP 接口仅用于本地健康诊断。克隆源码后仍需准备本机依赖、设备 SDK、运行配置和配套原生程序。
