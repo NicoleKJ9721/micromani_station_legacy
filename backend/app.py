@@ -27,7 +27,17 @@ from starlette.websockets import WebSocketState
 
 from backend.app_factory import create_services
 from backend.core.camera_rectification import lens_geometry
-from backend.core.camera_roles import CAMERA_KEYS, MICROSCOPE_FPS, STANDARD_CAMERA_KEYS, active_camera_keys
+from backend.core.camera_roles import (
+    CAMERA_KEYS,
+    MICROSCOPE_FPS,
+    MICROSCOPE_ROI_KEY,
+    RECORDED_CAMERA_KEYS,
+    STANDARD_CAMERA_KEYS,
+    active_camera_keys,
+    microscope_capture_fps,
+    microscope_roi_enabled,
+    recorded_camera_keys,
+)
 from backend.core.participation import participation, hardware_sides, source_sides
 from backend.core.config import SettingsService
 from backend.core.work_origin import require_current_work_origin
@@ -70,6 +80,7 @@ from backend.services.dataset_replay import DatasetReplayService
 from backend.services.control_watchdog import ControlLeaseUnavailable, ControlWatchdog
 from backend.services.gripper_backend import idle_gripper_feedback_payload, native_teleop_enabled
 from backend.services.pico_network import PicoNetworkDetectionError, detect_pico_network
+from backend.services.pico_teleop import teleop_source_kind
 from backend.services.policy_bridge import build_policy_action_plan, lerobot_motion_from_ui, lerobot_state_from_ui
 from backend.services.policy_gripper_observation import PolicyGripperObservation, PolicyGripperFeedbackUnavailable
 from backend.services.teleop_mapping import SideName
@@ -454,6 +465,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
     telemetry = svc.telemetry
     hal = svc.hal
     teleop_mapper = svc.teleop_mapper
+    pico_teleop = svc.pico_teleop
     gripper_router = svc.gripper_router
     commands = svc.commands
     recorder = svc.recorder
@@ -473,6 +485,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
     app.state.hardware = hardware
     app.state.gripper_router = gripper_router
     app.state.teleop_mapper = teleop_mapper
+    app.state.pico_teleop = pico_teleop
     app.state.recorder = recorder
     app.state.stability = stability
     app.state.policy = policy
@@ -482,6 +495,34 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
     app.state.teleop_background_tasks = set()
     stability.set_ws_client_count_provider(lambda: len(app.state.ws_clients))
 
+    async def handle_pico_episode_event(action_name: str) -> None:
+        try:
+            rec_status = await asyncio.to_thread(recorder.status)
+            if not rec_status.get("active"):
+                return
+            if action_name == "save_success" and rec_status.get("recording"):
+                await recorder.save_episode()
+            elif action_name == "start" and not rec_status.get("recording") and rec_status.get("resetPending"):
+                await recorder.skip_reset()
+        except Exception as exc:  # noqa: BLE001
+            logs.warning("[LEROBOT]", f"PICO-4 右手 A 键录制切换未执行: {exc}")
+
+    async def handle_pico_return_home() -> None:
+        try:
+            cfg = await asyncio.to_thread(settings.get_config)
+            if not bool(cfg.get("teleop", {}).get("pico", {}).get("allowBButtonReturnHome", False)):
+                logs.info("[HAL]", "PICO-4 右手 B 键已触发回原点事件（默认安全禁用，可在设置中开启）")
+                return
+            recorder.require_work_origin_return_allowed()
+            await commands.return_to_work_origin(WorkOriginReturnRequest(side="both"))
+        except Exception as exc:  # noqa: BLE001
+            logs.warning("[HAL]", f"PICO-4 右手 B 键回原点被安全门控拦截: {exc}")
+
+    pico_teleop.set_callbacks(
+        on_episode_event=handle_pico_episode_event,
+        on_return_home=handle_pico_return_home,
+    )
+
     def invalidate_control_session() -> None:
         policy.invalidate_pending_actions()
         commands.safety.interrupt(emergency=True)
@@ -489,7 +530,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
     def control_motion_active() -> bool:
         # 回放、遥操作、策略执行、在途夹爪命令或任一运动操作进行中断开浏览器才急停；空闲断开只保持 HAL 租约。
         return (replay.active or commands.safety.operation_active() or commands.gripper_motion_inflight()
-                or teleop_mapper.control_active() or policy.dispatch_active())
+                or teleop_mapper.control_active() or pico_teleop.control_active() or policy.dispatch_active())
 
     async def control_axes_stationary() -> bool:
         # 只认检查开始后的新采样：读卡缓存可能早于刚下发的点动。新采样明确在动立即判运动，
@@ -826,15 +867,16 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         elif not hal_health.ltdmc_ok:
             failures.append("HAL motion controller ltdmc_ok=false")
 
-        omega_status = await omega7_serial_status(config, hal_health)
-        if selected:
-            hands = omega_status.get("hands", [])
-            for side in source_sides(config, selected):
-                hand = next((h for h in hands if h.get("side") == side), {})
-                if not hand.get("connected") or not hand.get("lastReadOk"):
-                    failures.append(f"参与采集的 {side} 主手不可用")
-        elif not bool(omega_status.get("ok", False)):
-            failures.append(str(omega_status.get("message") or "Omega.7 devices not recognized"))
+        if teleop_source_kind(config) == "omega7":
+            omega_status = await omega7_serial_status(config, hal_health)
+            if selected:
+                hands = omega_status.get("hands", [])
+                for side in source_sides(config, selected):
+                    hand = next((h for h in hands if h.get("side") == side), {})
+                    if not hand.get("connected") or not hand.get("lastReadOk"):
+                        failures.append(f"参与采集的 {side} 主手不可用")
+            elif not bool(omega_status.get("ok", False)):
+                failures.append(str(omega_status.get("message") or "Omega.7 devices not recognized"))
 
         # 录制不依赖 PICO；ADB 外部脚本不能拖住启动请求并触发控制请求超时。
         hardware_status = await asyncio.to_thread(hardware.status, include_gripper=False, include_pico=False)
@@ -901,6 +943,11 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             except RuntimeError as exc:
                 teleop_errors[source] = str(exc)
                 logs.error("[HAL]", f"teleop close-release failed source={source}: {exc}")
+        try:
+            await pico_teleop.stop(force=True)
+        except Exception as exc:  # noqa: BLE001
+            teleop_errors["pico"] = str(exc)
+            logs.error("[HAL]", f"PICO teleop close-release failed: {exc}")
         logs.warning("[BACKEND]", f"runtime handles released: {reason}")
         return {
             "releasedGrippers": released_grippers,
@@ -963,6 +1010,14 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         await recorder.prepare_native_runtime(await get_config_async())
 
     async def restore_idle_gripper_sampling(config: dict[str, Any], *, check_status: bool = False) -> None:
+        if gripper_router.is_pgea(config):
+            # PGEA-2-10-O-S 由 Python 后台串口线程管理，不向 HAL 下发 Jodell worker 采样命令。
+            if _real_hardware_mode(config) and gripper_router.pgea_service is not None:
+                try:
+                    await asyncio.to_thread(gripper_router.pgea_service.ensure_started, config)
+                except Exception as exc:  # noqa: BLE001
+                    logs.warning("[GRIPPER]", f"PGEA startup sampling unavailable: {exc}")
+            return
         gripper = config.get("gripper", {})
         if not (_real_hardware_mode(config) and native_teleop_enabled(config)
                 and gripper.get("workerTransport") in ("dll", "modbus") and gripper.get("processWorkersEnabled", True)):
@@ -1022,7 +1077,15 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             except Exception as exc:
                 logs.error("[HAL]", f"shutdown background task cleanup failed: {exc}")
         app.state.teleop_background_tasks.clear()
-        # 单个模块释放失败不能跳过其余资源，尤其是遥测线程池。
+        # 单个模块释放失败不能跳过其余资源，尤其是 PICO 线程、PGEA 串口线程与遥测线程池。
+        try:
+            await pico_teleop.shutdown()
+        except Exception as exc:
+            logs.error("[HAL]", f"shutdown PICO teleop cleanup failed: {exc}")
+        try:
+            await gripper_router.stop()
+        except Exception as exc:
+            logs.error("[GRIPPER]", f"shutdown gripper cleanup failed: {exc}")
         for label, cleanup in (("camera", hardware.cameras.close_all), ("telemetry", telemetry.shutdown)):
             try:
                 await asyncio.to_thread(cleanup)
@@ -1042,6 +1105,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         hardware_status = await asyncio.to_thread(hardware.status, include_gripper=False)
         hardware_status["gripper"] = await gripper_router.status(health_config)
         hardware_status["omega7"] = await omega7_serial_status(health_config, hal_health)
+        hardware_status["picoTeleop"] = pico_teleop.status(health_config)
         runtime_status = {
             "backendDeployment": await asyncio.to_thread(backend_deployment_status),
             "halDeployment": await asyncio.to_thread(hal_deployment_status),
@@ -1063,6 +1127,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         status = await asyncio.to_thread(hardware.status, include_gripper=False)
         status["gripper"] = await gripper_router.status(config)
         status["omega7"] = await omega7_serial_status(config)
+        status["picoTeleop"] = pico_teleop.status(config)
         status["runtime"] = {
             "backendDeployment": await asyncio.to_thread(backend_deployment_status),
             "halDeployment": await asyncio.to_thread(hal_deployment_status),
@@ -1089,7 +1154,15 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail={"message": "请先结束回放，再修改跟踪偏差停机阈值"})
         invalidate_changed_force_mappings(current, candidate, confirm_side=confirm_side)
         if any(current.get("cameras", {}).get(key) != candidate.get("cameras", {}).get(key)
-               for key in ("microscopeEnabled", "microscopeIdentity")) and recorder.camera_configuration_busy():
+               for key in (
+                   "microscopeEnabled",
+                   "microscopeIdentity",
+                   "microscopeCaptureFps",
+                   "microscopeSaveSize",
+                   "microscopeRoiEnabled",
+                   "microscopeRoiSize",
+                   "microscopeRoiCenter",
+               )) and recorder.camera_configuration_busy():
             raise HTTPException(status_code=409, detail={"message": "请先结束录制会话再修改显微相机"})
         if current.get("cameras") != candidate.get("cameras"):
             profiles = candidate.get("cameras", {}).get("lensIntrinsics", {})
@@ -1125,7 +1198,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             if automatic["running"] or automatic["queueDepth"]:
                 raise RuntimeError("force configuration recovery requires automatic execution and queued actions stopped")
             teleop = teleop_mapper.status(current)
-            if any(teleop[key] for key in ("armed", "running", "transitioning", "sources")):
+            if any(teleop[key] for key in ("armed", "running", "transitioning", "sources")) or pico_teleop.control_active():
                 raise RuntimeError("force configuration recovery requires all teleop sources stopped")
 
         check_configuration()
@@ -1153,7 +1226,9 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
                 save_options = {"before_commit": before_commit} if before_commit is not None else {}
                 if confirmMappingSide is not None:
                     save_options["confirm_mapping_side"] = confirmMappingSide
-                return await asyncio.to_thread(settings.save_config, candidate, **save_options)
+                saved = await asyncio.to_thread(settings.save_config, candidate, **save_options)
+                pico_teleop.reconfigure_from_config(saved)
+                return saved
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,
@@ -1189,6 +1264,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
                     candidate,
                     **save_options,
                 )
+                pico_teleop.reconfigure_from_config(active)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail={"code": "VALIDATION_ERROR", "message": str(exc)}) from exc
         except ControlLeaseUnavailable as exc:
@@ -1221,6 +1297,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
                 check_configuration()
                 save_options = {"before_commit": before_commit} if before_commit is not None else {}
                 config = await asyncio.to_thread(settings.apply_snapshot, snapshot_id, **save_options)
+                pico_teleop.reconfigure_from_config(config)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "snapshot not found"}) from exc
         except ValueError as exc:
@@ -1331,6 +1408,11 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
     # 启动自动策略执行。
     @app.post("/api/auto/start")
     async def auto_start(payload: dict[str, Any] | None = None) -> ApiEnvelope:
+        if pico_teleop.control_active() or teleop_mapper.control_active() or replay.active:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "AUTO_CONFLICT", "message": "请先停止遥操作和数据集回放后再启动自动策略执行"},
+            )
         try:
             return envelope(await policy.auto_start(payload))
         except FileNotFoundError as exc:
@@ -1354,6 +1436,11 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
     # 派发自动策略队列中的下一步动作。
     @app.post("/api/auto/dispatch_next")
     async def auto_dispatch_next() -> ApiEnvelope:
+        if pico_teleop.control_active() or teleop_mapper.control_active() or replay.active:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "AUTO_CONFLICT", "message": "请先停止遥操作和数据集回放后再派发策略动作"},
+            )
         try:
             return envelope(await policy.dispatch_next())
         except ControlLeaseUnavailable as exc:
@@ -1701,6 +1788,11 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail={"code": "POLICY_ACTION_BLOCKED", "message": str(exc)}) from exc
         if dry_run:
             return envelope({"dryRun": True, "sent": False, "plan": plan, "dataContract": data_contract_metadata()})
+        if pico_teleop.control_active() or teleop_mapper.control_active() or replay.active:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "POLICY_ACTION_BLOCKED", "message": "请先停止遥操作和数据集回放后再执行策略动作"},
+            )
         results: dict[str, Any] = {"motion": {}, "grippers": {}}
         dispatch_started = False
         t_mark = time.perf_counter()
@@ -1834,7 +1926,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             if policy_gripper_senders.get(key) is asyncio.current_task():
                 policy_gripper_senders.pop(key, None)
 
-    policy_gripper_observation = PolicyGripperObservation(hal)
+    policy_gripper_observation = PolicyGripperObservation(hal, gripper_router=gripper_router)
 
     async def _policy_gripper_state(config: dict[str, Any], sides: list[str], *, ensure_sampling: bool):
         if _real_hardware_mode(config):
@@ -1908,7 +2000,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         def tare_readiness() -> None:
             control_watchdog.require_ack_ready()
             # HAL 去皮不再先急停，需由后端拒绝仍可能产生运动的遥操作、回放和自动执行。
-            if replay.active or teleop_mapper.control_active() or policy.dispatch_active():
+            if replay.active or teleop_mapper.control_active() or pico_teleop.control_active() or policy.dispatch_active():
                 raise RuntimeError("stop teleoperation, dataset replay and automatic execution before force self-check")
 
         try:
@@ -1967,7 +2059,10 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail={"code": "BAD_SIDE", "message": "side must be left or right"})
         config = await get_config_async()
         result = await gripper_router.diagnose(config, side)
-        logs.info("[GRIPPER]" if result.ok else "[GRIPPER]", result.message)
+        if result.ok:
+            logs.info("[GRIPPER]", result.message)
+        else:
+            logs.warning("[GRIPPER]", result.message)
         return envelope(gripper_result_payload(result))
 
     # 启动夹爪遥操作。
@@ -1982,12 +2077,168 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         logs.info("[HAL]", "teleop clutch toggle requested")
         return envelope({"clutchActive": True})
 
-    # 设置遥操作速度倍率。
+    # 设置遥操作速度倍率（PICO-4 模式下同步切换比例档位）。
     @app.post("/api/teleop/speed")
     async def teleop_speed(payload: dict[str, Any]) -> ApiEnvelope:
-        mode = payload.get("mode", "unknown")
+        mode = str(payload.get("mode", "normal"))
+        config = await get_config_async()
+        if teleop_source_kind(config) == "pico":
+            preset_alias = {"fast": "coarse", "coarse": "coarse", "normal": "normal", "medium": "normal", "fine": "fine", "ultra_fine": "ultra_fine", "direct_1to1": "direct_1to1"}
+            preset = preset_alias.get(mode, mode)
+            try:
+                status = pico_teleop.set_gear(preset)
+                config.setdefault("teleop", {}).setdefault("pico", {})["activePreset"] = status.get("active_preset", preset)
+                await asyncio.to_thread(settings.save_config, config, emit_log=False)
+                logs.info("[HAL]", f"PICO-4 档位已切换为 {status.get('preset_label', preset)}")
+                return envelope({"mode": status.get("active_preset", preset), "picoTeleop": status})
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail={"code": "BAD_PICO_GEAR", "message": str(exc)}) from exc
         logs.info("[HAL]", f"teleop speed mode={mode}")
         return envelope({"mode": mode})
+
+    # 查询轻量化 PICO-4 遥操作状态。
+    @app.get("/api/teleop/pico/status")
+    async def pico_teleop_status_route() -> ApiEnvelope:
+        return envelope(pico_teleop.status())
+
+    # 连接并启动 PICO-4 遥操作（优先 XRoboToolkit SDK，可选 UDP JSON / Mock）。
+    @app.post("/api/teleop/pico/connect")
+    async def pico_teleop_connect(payload: dict[str, Any] | None = None) -> ApiEnvelope:
+        if replay.active or policy.dispatch_active() or teleop_mapper.control_active():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "TELEOP_CONFLICT", "message": "请先停止数据集回放、策略执行或 Omega.7 遥操作后再连接 PICO-4"},
+            )
+        safety_token = commands.safety.capture()
+        try:
+            commands.safety.check(safety_token)
+        except ControlLeaseUnavailable as exc:
+            raise HTTPException(status_code=409, detail={"code": "CONTROL_LEASE_UNAVAILABLE", "message": str(exc)}) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail={"code": "SAFETY_BLOCKED", "message": str(exc)}) from exc
+
+        config = await get_config_async()
+        prev_left = bool(config.get("teleop", {}).get("leftConnected", False))
+        prev_right = bool(config.get("teleop", {}).get("rightConnected", False))
+        body = payload if isinstance(payload, dict) else {}
+        if body:
+            pico_cfg = config.setdefault("teleop", {}).setdefault("pico", {})
+            if "source" in body:
+                pico_cfg["source"] = str(body["source"])
+            if "udpPort" in body:
+                pico_cfg["udpPort"] = int(body["udpPort"])
+            if "sdkModule" in body:
+                pico_cfg["sdkModule"] = str(body["sdkModule"])
+            config["teleop"]["leftConnected"] = bool(body.get("leftConnected", True))
+            config["teleop"]["rightConnected"] = bool(body.get("rightConnected", True))
+            await asyncio.to_thread(settings.save_config, config, emit_log=False)
+        else:
+            config["teleop"]["leftConnected"] = True
+            config["teleop"]["rightConnected"] = True
+            await asyncio.to_thread(settings.save_config, config, emit_log=False)
+        try:
+            status = await pico_teleop.start("teleop-connect")
+            commands.safety.check(safety_token)
+            return envelope(status)
+        except ControlLeaseUnavailable as exc:
+            await pico_teleop.stop("teleop-connect")
+            rollback = await get_config_async()
+            rollback["teleop"]["leftConnected"] = prev_left
+            rollback["teleop"]["rightConnected"] = prev_right
+            await asyncio.to_thread(settings.save_config, rollback, emit_log=False)
+            raise HTTPException(status_code=409, detail={"code": "CONTROL_LEASE_UNAVAILABLE", "message": str(exc)}) from exc
+        except RuntimeError as exc:
+            await pico_teleop.stop("teleop-connect")
+            rollback = await get_config_async()
+            rollback["teleop"]["leftConnected"] = prev_left
+            rollback["teleop"]["rightConnected"] = prev_right
+            await asyncio.to_thread(settings.save_config, rollback, emit_log=False)
+            logs.error("[HAL]", f"PICO-4 连接失败: {exc}")
+            raise HTTPException(status_code=503, detail={"code": "PICO_TELEOP_UNAVAILABLE", "message": str(exc)}) from exc
+
+    # 断开并停止 PICO-4 遥操作。
+    @app.post("/api/teleop/pico/disconnect")
+    async def pico_teleop_disconnect() -> ApiEnvelope:
+        config = await get_config_async()
+        config["teleop"]["leftConnected"] = False
+        config["teleop"]["rightConnected"] = False
+        await asyncio.to_thread(settings.save_config, config, emit_log=False)
+        status = await pico_teleop.stop("teleop-connect")
+        return envelope(status)
+
+    # 热更新 PICO-4 遥操作映射与除颤参数。
+    @app.put("/api/teleop/pico/config")
+    async def pico_teleop_update_config(payload: dict[str, Any]) -> ApiEnvelope:
+        control_watchdog.require_ready()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail={"code": "BAD_PAYLOAD", "message": "payload must be an object"})
+        config = await get_config_async()
+        pico_cfg = config.setdefault("teleop", {}).setdefault("pico", {})
+        for key, value in payload.items():
+            if isinstance(value, dict) and isinstance(pico_cfg.get(key), dict):
+                pico_cfg[key].update(value)
+            else:
+                pico_cfg[key] = value
+        saved = await asyncio.to_thread(settings.save_config, config, emit_log=False)
+        try:
+            status = pico_teleop.reconfigure_from_config(saved)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "BAD_PICO_CONFIG", "message": str(exc)}) from exc
+        return envelope({"pico": saved["teleop"]["pico"], "status": status})
+
+    # 切换 PICO-4 比例缩放档位（1:1 / 1:6.7 / 1:20 / 1:100 / 1:500 或 cycle，同时兼容 gearIndex）。
+    @app.post("/api/teleop/pico/gear")
+    async def pico_teleop_gear(payload: dict[str, Any] | None = None) -> ApiEnvelope:
+        control_watchdog.require_ready()
+        body = payload if isinstance(payload, dict) else {}
+        if "preset" in body and body["preset"] is not None:
+            gear_arg: str | int | None = str(body["preset"])
+        elif "gearIndex" in body and isinstance(body["gearIndex"], int) and not isinstance(body["gearIndex"], bool):
+            gear_arg = int(body["gearIndex"])
+        else:
+            gear_arg = "cycle"
+        try:
+            status = pico_teleop.set_gear(gear_arg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "BAD_PICO_GEAR", "message": str(exc)}) from exc
+        config = await get_config_async()
+        config.setdefault("teleop", {}).setdefault("pico", {})["activePreset"] = status.get("active_preset", "normal")
+        await asyncio.to_thread(settings.save_config, config, emit_log=False)
+        return envelope(status)
+
+    # 切换 PICO-4 旋转锁定状态。
+    @app.post("/api/teleop/pico/rotation_lock")
+    async def pico_teleop_rotation_lock(payload: dict[str, Any]) -> ApiEnvelope:
+        control_watchdog.require_ready()
+        locked = bool(payload.get("locked", False)) if isinstance(payload, dict) else False
+        status = pico_teleop.set_rotation_lock(locked)
+        config = await get_config_async()
+        config.setdefault("teleop", {}).setdefault("pico", {})["rotationLocked"] = locked
+        await asyncio.to_thread(settings.save_config, config, emit_log=False)
+        return envelope(status)
+
+    # 切换 PICO-4 除颤滤波器方法与参数（同时兼容 method / filterType 字段）。
+    @app.post("/api/teleop/pico/filter")
+    async def pico_teleop_filter(payload: dict[str, Any]) -> ApiEnvelope:
+        control_watchdog.require_ready()
+        raw_method = payload.get("method") if isinstance(payload, dict) else None
+        if not raw_method and isinstance(payload, dict):
+            raw_method = payload.get("filterType")
+        if not isinstance(payload, dict) or not raw_method:
+            raise HTTPException(status_code=400, detail={"code": "BAD_PICO_FILTER", "message": "method is required"})
+        method = str(raw_method)
+        params = payload.get("params") if isinstance(payload.get("params"), dict) else None
+        try:
+            status = pico_teleop.set_filter(method, params)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "BAD_PICO_FILTER", "message": str(exc)}) from exc
+        config = await get_config_async()
+        filter_cfg = config.setdefault("teleop", {}).setdefault("pico", {}).setdefault("filter", {})
+        filter_cfg["method"] = status.get("filter_method", method)
+        if params:
+            filter_cfg.setdefault(filter_cfg["method"], {}).update(params)
+        await asyncio.to_thread(settings.save_config, config, emit_log=False)
+        return envelope(status)
 
     # 建立指定侧 Omega.7 遥操作逻辑连接。
     @app.post("/api/teleop/{side}/connect")
@@ -1997,6 +2248,16 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         side_name = cast(SideName, side)
         safety_token = commands.safety.capture()
         pending_config = await get_config_async()
+        if teleop_source_kind(pending_config) == "pico":
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "TELEOP_SOURCE_MISMATCH", "message": "当前遥操作源为 PICO-4，请先在设置中切换为 Omega.7 或使用 PICO-4 连接入口"},
+            )
+        if pico_teleop.control_active() or replay.active or policy.dispatch_active():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "TELEOP_CONFLICT", "message": "请先停止 PICO-4 遥操作、数据集回放或策略执行后再连接 Omega.7"},
+            )
         commands.safety.check(safety_token)
         validate_teleop_connect_ready(side_name, pending_config)
         hand = await require_teleop_hand_live(side_name)
@@ -2157,16 +2418,18 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
     # 应用指定相机调参配置。
     @app.post("/api/cameras/{camera}/tuning/apply")
     async def camera_tuning_apply(camera: str, config: AppConfig | None = None) -> ApiEnvelope:
-        if camera not in STANDARD_CAMERA_KEYS:
+        if camera not in CAMERA_KEYS:
             raise HTTPException(
                 status_code=400,
-                detail={"code": "BAD_CAMERA", "message": "camera must be global, wrist_left, or wrist_right"},
+                detail={"code": "BAD_CAMERA", "message": "camera must be global, wrist_left, wrist_right, or microscope"},
             )
         active = (
             await asyncio.to_thread(settings.save_config, config.model_dump(mode="json"), emit_log=False)
             if config is not None
             else await get_config_async()
         )
+        if camera == "microscope" and camera not in active_camera_keys(active):
+            raise HTTPException(status_code=409, detail={"code": "CAMERA_DISABLED", "message": "显微通道未启用"})
         try:
             result = await asyncio.to_thread(hardware.cameras.apply_tuning, active, camera)
         except ControlLeaseUnavailable as exc:
@@ -2176,10 +2439,14 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
         logs.info("[CAMERA]", f"{camera} tuning applied: {result['profile']}")
         return envelope(result)
 
-    # 获取指定相机 JPEG 快照。
+    # 获取指定相机 JPEG 快照（支持 microscope_roi 派生流与可选 ?w= 预览缩放）。
     @app.get("/api/cameras/{camera}/snapshot")
-    async def camera_snapshot(camera: str, raw: bool = False) -> Response:
-        if camera not in CAMERA_KEYS:
+    async def camera_snapshot(
+        camera: str,
+        raw: bool = False,
+        w: int | None = Query(default=None, ge=64, le=3840),
+    ) -> Response:
+        if camera not in RECORDED_CAMERA_KEYS:
             raise HTTPException(
                 status_code=400,
                 detail={"code": "BAD_CAMERA", "message": "unknown camera role"},
@@ -2188,7 +2455,16 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             config = await get_config_async()
             if camera == "microscope" and camera not in active_camera_keys(config):
                 raise HTTPException(status_code=409, detail={"code": "CAMERA_DISABLED", "message": "显微通道未启用"})
-            if raw:
+            if camera == MICROSCOPE_ROI_KEY and (
+                "microscope" not in active_camera_keys(config) or not microscope_roi_enabled(config)
+            ):
+                raise HTTPException(status_code=409, detail={"code": "CAMERA_DISABLED", "message": "显微 ROI 通道未启用"})
+            if w is not None:
+                if raw:
+                    jpeg = await asyncio.to_thread(hardware.cameras.snapshot, config, camera, raw=True, width=w)
+                else:
+                    jpeg = await asyncio.to_thread(hardware.cameras.snapshot, config, camera, width=w)
+            elif raw:
                 jpeg = await asyncio.to_thread(hardware.cameras.snapshot, config, camera, raw=True)
             else:
                 jpeg = await asyncio.to_thread(hardware.cameras.snapshot, config, camera)
@@ -2196,50 +2472,86 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail={"code": "CONTROL_LEASE_UNAVAILABLE", "message": str(exc)}) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail={"code": "CAMERA_UNAVAILABLE", "message": str(exc)}) from exc
-        corrected = not raw and camera in config["cameras"].get("lensIntrinsics", {}) and camera != "microscope"
+        corrected = (
+            not raw
+            and camera in config["cameras"].get("lensIntrinsics", {})
+            and camera not in ("microscope", MICROSCOPE_ROI_KEY)
+        )
         return Response(content=jpeg, media_type="image/jpeg", headers={
             "Cache-Control": "no-store", "X-AppStation-Image-Space": "undistorted" if corrected else "raw",
         })
 
-    # 获取指定相机 MJPEG 视频流。
+    # 获取指定相机 MJPEG 视频流（支持 microscope_roi、可选 ?w= 缩放及客户端断开立即回收）。
     @app.get("/api/cameras/{camera}/stream")
-    async def camera_stream(camera: str) -> StreamingResponse:
-        if camera not in CAMERA_KEYS:
+    async def camera_stream(
+        camera: str,
+        request: Request,
+        w: int | None = Query(default=None, ge=64, le=3840),
+    ) -> StreamingResponse:
+        if camera not in RECORDED_CAMERA_KEYS:
             raise HTTPException(
                 status_code=400,
                 detail={"code": "BAD_CAMERA", "message": "unknown camera role"},
             )
 
-        if camera == "microscope" and camera not in active_camera_keys(await get_config_async()):
+        initial_config = await get_config_async()
+        if camera == "microscope" and camera not in active_camera_keys(initial_config):
             raise HTTPException(status_code=409, detail={"code": "CAMERA_DISABLED", "message": "显微通道未启用"})
+        if camera == MICROSCOPE_ROI_KEY and (
+            "microscope" not in active_camera_keys(initial_config) or not microscope_roi_enabled(initial_config)
+        ):
+            raise HTTPException(status_code=409, detail={"code": "CAMERA_DISABLED", "message": "显微 ROI 通道未启用"})
 
         async def frames() -> AsyncIterator[bytes]:
-            period = 1.0 / (MICROSCOPE_FPS if camera == "microscope" else 30)
             last_sequence = -1
-            while True:
-                started = time.monotonic()
-                try:
-                    config = await get_config_async()
-                    if camera not in active_camera_keys(config):
+            try:
+                while True:
+                    if await request.is_disconnected():
                         return
-                    last_sequence, jpeg = await asyncio.to_thread(
-                        hardware.cameras.wait_for_frame,
-                        config,
-                        camera,
-                        last_sequence,
-                        2.0,
-                    )
-                    yield (
-                        b"--frame\r\n"
-                        b"Content-Type: image/jpeg\r\n"
-                        b"Cache-Control: no-store\r\n\r\n"
-                        + jpeg
-                        + b"\r\n"
-                    )
-                except RuntimeError:
-                    await asyncio.sleep(0.25)
-                    continue
-                await asyncio.sleep(max(0.0, period - (time.monotonic() - started)))
+                    started = time.monotonic()
+                    try:
+                        config = await get_config_async()
+                        if camera not in recorded_camera_keys(config):
+                            return
+                        target_fps = (
+                            microscope_capture_fps(config)
+                            if camera in ("microscope", MICROSCOPE_ROI_KEY)
+                            else 30
+                        )
+                        period = 1.0 / max(1, target_fps)
+                        if w is not None:
+                            last_sequence, jpeg = await asyncio.to_thread(
+                                hardware.cameras.wait_for_frame,
+                                config,
+                                camera,
+                                last_sequence,
+                                2.0,
+                                width=w,
+                            )
+                        else:
+                            last_sequence, jpeg = await asyncio.to_thread(
+                                hardware.cameras.wait_for_frame,
+                                config,
+                                camera,
+                                last_sequence,
+                                2.0,
+                            )
+                        if await request.is_disconnected():
+                            return
+                        yield (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpeg)}\r\n".encode("ascii")
+                            + b"Cache-Control: no-store\r\n\r\n"
+                            + jpeg
+                            + b"\r\n"
+                        )
+                    except RuntimeError:
+                        await asyncio.sleep(0.25)
+                        continue
+                    await asyncio.sleep(max(0.0, period - (time.monotonic() - started)))
+            except asyncio.CancelledError:
+                return
 
         return StreamingResponse(
             frames(),
@@ -2780,19 +3092,19 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
                                     else None
                                 ),
                             }
-                        raw_enabled_confirmed = motion_state.get("enabled_confirmed")
-                        if (isinstance(raw_enabled_confirmed, list) and len(raw_enabled_confirmed) == 12
-                                and all(type(value) is bool for value in raw_enabled_confirmed)):
-                            motion_axis_enabled_confirmed = {
-                                "left": list(raw_enabled_confirmed[:6]),
-                                "right": list(raw_enabled_confirmed[6:12]),
-                            }
                         elif isinstance(raw_enabled, dict):
                             raw_left_enabled = raw_enabled.get("left")
                             raw_right_enabled = raw_enabled.get("right")
                             motion_enabled = {
                                 "left": raw_left_enabled if isinstance(raw_left_enabled, bool) else None,
                                 "right": raw_right_enabled if isinstance(raw_right_enabled, bool) else None,
+                            }
+                        raw_enabled_confirmed = motion_state.get("enabled_confirmed")
+                        if (isinstance(raw_enabled_confirmed, list) and len(raw_enabled_confirmed) == 12
+                                and all(type(value) is bool for value in raw_enabled_confirmed)):
+                            motion_axis_enabled_confirmed = {
+                                "left": list(raw_enabled_confirmed[:6]),
+                                "right": list(raw_enabled_confirmed[6:12]),
                             }
                     omega_hands: list[dict[str, Any]] | None = None
                     if hal_health.connected and hal_health.omega7_ok:
@@ -2826,6 +3138,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
                         force_state = cached_force_state
                     safety = force_state.get("safety") if isinstance(force_state, dict) else None
                     if isinstance(safety, dict):
+                        pico_teleop.set_force_latched(bool(safety.get("latched")))
                         safety_signature = tuple(safety.get(key) for key in ("latched", "reason", "side", "channel"))
                         if safety_signature != last_force_safety:
                             logs.event(
@@ -2840,14 +3153,15 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
                         hal_health.mode != "real" or (hal_health.ltdmc_ok and motion_state is not None)
                     )
                     active_native_gripper_status = None
-                    if gripper_router.is_native(active_config):
+                    if gripper_router.is_native(active_config) or gripper_router.is_pgea(active_config):
                         try:
                             active_native_gripper_status = await gripper_router.status(active_config)
                         except Exception as exc:
                             # 夹爪状态失败只影响夹爪；运动、力状态与日志仍须送达。
-                            message = f"native gripper status unavailable: {exc}"
+                            message = f"gripper status unavailable: {exc}"
                             active_native_gripper_status = {
-                                "ok": False, "message": message, "nativeManaged": True,
+                                "ok": False, "message": message, "nativeManaged": gripper_router.is_native(active_config),
+                                "pgeaManaged": gripper_router.is_pgea(active_config),
                                 "positionMm": {"left": -1.0, "right": -1.0},
                                 "sides": {
                                     side: {"ok": False, "positionMm": -1.0, "message": message}
@@ -2868,6 +3182,7 @@ def create_app(runtime_dir: Path | None = None) -> FastAPI:
                         omega_hands=omega_hands,
                         force_state=force_state,
                         native_gripper_status=active_native_gripper_status,
+                        pico_teleop_status=pico_teleop.status(active_config),
                         hal_ok=hal_ok,
                         config=active_config,
                     )

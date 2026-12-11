@@ -61,6 +61,9 @@ export function parseTelemetryFrame(value: unknown): TelemetryFrame {
     if (safety !== undefined && (!isWireRecord(safety)
       || ['latched', 'canAcknowledge'].some(key => safety[key] !== undefined && typeof safety[key] !== 'boolean'))) fail('forceStatus.safety')
   }
+  if (value.picoTeleop !== undefined && value.picoTeleop !== null && !isWireRecord(value.picoTeleop)) {
+    fail('picoTeleop')
+  }
   return { ...value, motionEnabled, motionAxisEnabled, motionAxisEnabledConfirmed } as unknown as TelemetryFrame
 }
 

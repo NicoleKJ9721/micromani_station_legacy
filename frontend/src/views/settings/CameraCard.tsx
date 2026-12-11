@@ -47,7 +47,7 @@ function inlineToneFromState(state: ConnectionState): InlineStatusTone {
   return 'pending'
 }
 
-export type CameraKey = keyof typeof cameraHardwareSpecs
+export type CameraKey = 'global' | 'wrist_left' | 'wrist_right'
 
 const defaultCameraTuning: Record<CameraKey, CameraTuningProfile> = {
   global: {

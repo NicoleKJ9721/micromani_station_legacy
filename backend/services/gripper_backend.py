@@ -9,19 +9,38 @@ import asyncio
 import os
 from typing import Any, Protocol, runtime_checkable
 
-from backend.core.gripper_protection import icf_target_min_gap_mm, icf_target_protection_enabled
 from backend.core.gripper_force import effective_grip_torque
+from backend.core.gripper_protection import icf_target_min_gap_mm, icf_target_protection_enabled
 from backend.drivers.gripper_rs485 import GripperResult
 
-
-GRIPPER_WORKER_TRANSPORTS = ("dll", "modbus")
+GRIPPER_WORKER_TRANSPORTS = ("dll", "modbus", "pgea_serial")
 GRIPPER_SAMPLE_HZ_RANGE = (1.0, 200.0)
 
 
-def hal_gripper_sampling_fields(config: dict[str, Any]) -> dict[str, object]:
-    """夹爪 worker 访问方式与反馈读取间隔；HAL 只认 "modbus"，其他值回落到 vendor DLL。"""
+def gripper_driver_kind(config: dict[str, Any]) -> str:
+    """区分当前夹爪驱动类型：默认 PGEA-2-10-O-S（Python RS485），显式配置 Jodell 时回落 HAL-native。"""
     gripper = config.get("gripper", {}) if isinstance(config.get("gripper"), dict) else {}
-    transport = str(gripper.get("workerTransport", "dll")).lower()
+    driver = str(gripper.get("driver", "")).strip().lower()
+    if driver in {"jodell", "hal_native", "native"}:
+        return "jodell"
+    if driver in {"pgea", "pgea_python"}:
+        return "pgea"
+    model = str(gripper.get("model", "")).strip().lower()
+    if model.startswith(("jodell", "epg")):
+        return "jodell"
+    return "pgea"
+
+
+def hal_gripper_sampling_fields(config: dict[str, Any]) -> dict[str, object]:
+    """夹爪访问方式与反馈读取间隔；显式 modbus/dll 保留，PGEA 默认走 pgea_serial。"""
+    gripper = config.get("gripper", {}) if isinstance(config.get("gripper"), dict) else {}
+    raw_transport = str(gripper.get("workerTransport", "")).strip().lower()
+    if raw_transport in ("dll", "modbus"):
+        transport = raw_transport
+    elif gripper_driver_kind(config) == "pgea":
+        transport = "pgea_serial"
+    else:
+        transport = "dll"
     try:
         sample_hz = float(gripper.get("sampleHz", 30))
     except (TypeError, ValueError):
@@ -30,7 +49,7 @@ def hal_gripper_sampling_fields(config: dict[str, Any]) -> dict[str, object]:
         sample_hz = 30.0
     sample_hz = min(max(sample_hz, GRIPPER_SAMPLE_HZ_RANGE[0]), GRIPPER_SAMPLE_HZ_RANGE[1])
     return {
-        "gripperWorkerTransport": transport if transport in GRIPPER_WORKER_TRANSPORTS else "dll",
+        "gripperWorkerTransport": transport,
         "gripperSampleIntervalMs": round(1000.0 / sample_hz, 3),
     }
 
@@ -111,6 +130,10 @@ def native_gripper_config_payload(config: dict[str, Any]) -> dict[str, object]:
     worker_timeout = gripper.get("workerCommandTimeoutMs")
     if worker_timeout is None:
         worker_timeout = float(gripper.get("workerCommandTimeoutSec", 2.0)) * 1000.0
+    sampling = hal_gripper_sampling_fields(config)
+    hal_transport = sampling["gripperWorkerTransport"]
+    if hal_transport not in ("dll", "modbus"):
+        hal_transport = "dll"
     return {
         "leftPort": str(gripper.get("leftPort", "COM8")),
         "rightPort": str(gripper.get("rightPort", "COM9")),
@@ -122,7 +145,8 @@ def native_gripper_config_payload(config: dict[str, Any]) -> dict[str, object]:
         "gripperProcessWorkersEnabled": bool(gripper.get("processWorkersEnabled", True)),
         "jodellWorkerExePath": str(gripper.get("jodellWorkerExePath", "")),
         "gripperWorkerCommandTimeoutMs": float(worker_timeout),
-        **hal_gripper_sampling_fields(config),
+        "gripperWorkerTransport": hal_transport,
+        "gripperSampleIntervalMs": sampling["gripperSampleIntervalMs"],
         "gripSpeed": int(gripper_teleop.get("gripSpeed", 255)),
         "gripTorque": int(effective_grip_torque(config)["rfcRaw"]),
         "icfTargetProtectionEnabled": icf_target_protection_enabled(config),
@@ -282,3 +306,58 @@ class NativeGripperAdapter:
 
     async def stop(self) -> None:
         return None
+
+
+class PgeaGripperAdapter:
+    """将 GripperBackend 契约适配到 Python 侧 PGEA-2-10-O-S 后台串口服务。"""
+
+    name = "pgea_python"
+
+    def __init__(self, service: Any) -> None:
+        self.service = service
+
+    def is_enabled(self, config: dict[str, Any]) -> bool:
+        return gripper_driver_kind(config) == "pgea"
+
+    async def status(self, config: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(self.service.status, config)
+
+    async def position(self, config: dict[str, Any], side: str) -> GripperResult:
+        status = await self.status(config)
+        detail = status.get("sides", {}).get(side, {}) if isinstance(status.get("sides"), dict) else {}
+        pos = detail.get("positionMm", -1.0)
+        ok = bool(detail.get("positionOk", False))
+        message = str(detail.get("message") or status.get("message") or "PGEA-2-10-O-S")
+        return GripperResult(ok, message, float(pos) if isinstance(pos, (int, float)) else None, dict(status))
+
+    async def diagnose(self, config: dict[str, Any], side: str) -> GripperResult:
+        ok, message, pos, details = await asyncio.to_thread(self.service.diagnose, config, side)
+        return GripperResult(ok, message, pos, details)
+
+    async def command(
+        self,
+        config: dict[str, Any],
+        side: str,
+        command: str,
+        target_mm: float | None,
+        *,
+        force_pct: int | None = None,
+        speed_pct: int | None = None,
+        full_calibration: bool = False,
+        allow_during_teleop: bool = False,
+    ) -> GripperResult:
+        ok, message, pos, details = await asyncio.to_thread(
+            self.service.manual_command,
+            config,
+            side,
+            command,
+            target_mm,
+            force_pct=force_pct,
+            speed_pct=speed_pct,
+            full_calibration=full_calibration,
+            allow_during_teleop=allow_during_teleop,
+        )
+        return GripperResult(ok, message, pos, {"pgeaManaged": True, "nativeManaged": False, **details})
+
+    async def stop(self) -> None:
+        await asyncio.to_thread(self.service.stop)

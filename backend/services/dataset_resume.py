@@ -34,6 +34,7 @@ def resume_metadata_error(
     resolutions: dict[str, Any],
     features: dict[str, Any],
     motion: dict[str, Any],
+    gripper: dict[str, Any] | None = None,
 ) -> str:
     """返回第一个无法证明兼容的原因；缺失信息不能用当前配置补造。"""
     for metadata in (info, saved):
@@ -83,6 +84,8 @@ def resume_metadata_error(
         return "缺少已有数据的字段格式"
     if ("observation.images.microscope" in features) != ("observation.images.microscope" in old_features):
         return "显微相机参与状态与原数据集不一致"
+    if ("observation.images.microscope_roi" in features) != ("observation.images.microscope_roi" in old_features):
+        return "显微局部缩放 ROI 通道参与状态与原数据集不一致"
     for name, expected in features.items():
         actual = old_features.get(name)
         if not isinstance(actual, dict) or any(
@@ -117,6 +120,13 @@ def resume_metadata_error(
         for kind in ("capture", "saved"):
             if not isinstance(old_size.get(kind), str) or not old_size[kind] or old_size[kind] != new_size.get(kind):
                 return f"相机 {role} 的采集或保存分辨率不一致"
+    if "observation.images.microscope_roi" in features:
+        old_roi, new_roi = old_resolutions.get("microscope_roi"), resolutions.get("microscope_roi")
+        if not isinstance(old_roi, dict) or not isinstance(new_roi, dict):
+            return "缺少显微局部缩放 ROI 的分辨率或裁剪框记录"
+        for kind in ("capture", "saved", "roiCenterPx", "roiSizePx"):
+            if old_roi.get(kind) != new_roi.get(kind):
+                return f"显微局部缩放 ROI 参数 {kind} 与原数据集不一致"
     if len(set(identities)) != len(identities):
         return "多个相机角色绑定到同一身份，无法确认续录条件"
     old_motion = hardware.get("motion")
@@ -135,6 +145,17 @@ def resume_metadata_error(
             return f"运动标定 {key} 含无效数值"
     if old_motion.get("stateUnitSpec") != motion.get("stateUnitSpec"):
         return "运动状态单位发生变化"
+    # 夹爪型号与行程变更（如旧 26 mm Jodell 与新 10 mm PGEA）不可混录同一数据集。
+    old_gripper = hardware.get("gripper")
+    if isinstance(old_gripper, dict) and isinstance(gripper, dict):
+        old_model = str(old_gripper.get("model") or "").strip().lower()
+        new_model = str(gripper.get("model") or "").strip().lower()
+        if old_model and new_model and old_model != new_model:
+            return f"夹爪型号与原数据集不一致（原 {old_gripper.get('model')}，当前 {gripper.get('model')}）"
+        old_stroke = old_gripper.get("strokeMm")
+        new_stroke = gripper.get("strokeMm")
+        if _positive_number(old_stroke) and _positive_number(new_stroke) and abs(float(old_stroke) - float(new_stroke)) > 1e-3:
+            return f"夹爪行程与原数据集不一致（原 {old_stroke} mm，当前 {new_stroke} mm）"
     history = saved.get("sessionHistory", [])
     if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
         return "采集会话历史损坏"

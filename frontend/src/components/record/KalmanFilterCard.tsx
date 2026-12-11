@@ -9,9 +9,12 @@ import type { AppConfig } from '../../types'
 import { UiCard, UiTag } from '../ui'
 
 type TeleopConfig = AppConfig['teleop']
-type NumericTeleopKey = {
-  [K in keyof TeleopConfig]: TeleopConfig[K] extends number ? K : never
-}[keyof TeleopConfig]
+type NumericTeleopKey = Exclude<
+  {
+    [K in keyof TeleopConfig]: TeleopConfig[K] extends number ? K : never
+  }[keyof TeleopConfig],
+  undefined
+>
 
 interface KalmanParam {
   key: NumericTeleopKey

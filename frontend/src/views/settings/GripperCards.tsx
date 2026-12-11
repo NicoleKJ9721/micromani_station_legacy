@@ -2,15 +2,16 @@
  * 夹爪设置卡与手动夹爪控制；从 SettingsView 按域拆出。
  * 展示语义：请求启停 / 命令进度 / 反馈健康 三者分离。
  */
-import { Hand, PlugZap, RotateCcw, Square } from 'lucide-react'
+import { Hand, PlugZap, RotateCcw, ShieldAlert, Square } from 'lucide-react'
 import { mockMode } from '../../api'
-import { UiButton, UiField, UiInput, UiNumber, UiSlider, UiSpace, UiSwitch, UiTag, UiText, UiTitle } from '../../components/ui'
+import { UiButton, UiField, UiInput, UiNumber, UiSelect, UiSlider, UiSpace, UiSwitch, UiTag, UiText, UiTitle } from '../../components/ui'
 import { useGripperDisplay } from '../../hooks/useGripperDisplay'
 import { useTelemetryStore } from '../../stores/telemetry'
 import { controlSafetyBlockReason } from '../../utils/controlSafety'
 import {
   armHardwareSpecs,
   hardwareSideForOperatorSide,
+  isPgeaGripper,
   operatorSideLabel,
   type RobotSide,
 } from '../../data'
@@ -31,16 +32,29 @@ import { commandLog, formatGripperPosition, safeGripperPosition } from './shared
 
 function useGripperSafetyCommand(
   hardwareSide: RobotSide,
-  issueManualGripperMove: (side: RobotSide, command: ManualGripperCommand, targetMm?: number) => void,
+  issueManualGripperMove: (
+    side: RobotSide,
+    command: ManualGripperCommand,
+    targetMm?: number,
+    options?: { forcePct?: number; speedPct?: number; fullCalibration?: boolean },
+  ) => void,
 ) {
   const blockReason = useTelemetryStore((state) => controlSafetyBlockReason(state, !mockMode))
-  const sendCommand = (command: ManualGripperCommand, targetMm?: number) => {
+  const sendCommand = (
+    command: ManualGripperCommand,
+    targetMm?: number,
+    options?: { forcePct?: number; speedPct?: number; fullCalibration?: boolean },
+  ) => {
     const reason = controlSafetyBlockReason(useTelemetryStore.getState(), !mockMode)
-    if (command !== 'stop' && command !== 'disable' && reason) {
+    if (command !== 'stop' && command !== 'disable' && command !== 'clear_error' && reason) {
       useTelemetryStore.getState().injectLog('WARNING', `夹爪操作受阻：${reason}`, '[GRIPPER]')
       return false
     }
-    issueManualGripperMove(hardwareSide, command, targetMm)
+    if (options !== undefined) {
+      issueManualGripperMove(hardwareSide, command, targetMm, options)
+    } else {
+      issueManualGripperMove(hardwareSide, command, targetMm)
+    }
     return true
   }
   return { blockReason, sendCommand }
@@ -61,7 +75,12 @@ export function GripperCard({
   updateConfig: (patch: Partial<AppConfig>) => void
   focusHash: string
   currentMm: number
-  issueManualGripperMove: (side: RobotSide, command: ManualGripperCommand, targetMm?: number) => void
+  issueManualGripperMove: (
+    side: RobotSide,
+    command: ManualGripperCommand,
+    targetMm?: number,
+    options?: { forcePct?: number; speedPct?: number; fullCalibration?: boolean },
+  ) => void
   injectLog: (level: 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR', msg: string, channel?: LogEntry['channel']) => void
   requestComparison: (comparison: PendingComparison) => void
 }) {
@@ -75,7 +94,24 @@ export function GripperCard({
   const enabledKey = hardwareSide === 'left' ? 'leftEnabled' : 'rightEnabled'
   const gripperEnabled = Boolean(config.gripper[enabledKey])
   const gripperDisplay = useGripperDisplay(hardwareSide)
-  const halNativeGripperTeleop = true
+  const sideStatus = useTelemetryStore((state) => state.frame.gripperStatus?.sides?.[hardwareSide])
+  const usePgea = isPgeaGripper(config)
+  const halNativeGripperTeleop = !usePgea
+  const strokeMm = config.gripper.strokeMm
+  const modelName = usePgea ? (config.gripper.model || 'PGEA-2-10-O-S') : 'EPG006'
+  const forcePct = config.gripper.forcePct ?? 20
+  const speedPct = config.gripper.speedPct ?? 50
+  const thermalState = sideStatus?.thermalState ?? 'normal'
+  const thermalTone: InlineStatusTone =
+    thermalState === 'critical' ? 'error' : thermalState === 'warning' || thermalState === 'derated' ? 'warn' : 'ok'
+  const thermalLabel =
+    thermalState === 'critical'
+      ? '过温保护'
+      : thermalState === 'derated'
+        ? `热降额 ×${(sideStatus?.thermalFactor ?? 0.6).toFixed(2)}`
+        : thermalState === 'warning'
+          ? '温度预警'
+          : '热状态正常'
   const { blockReason, sendCommand } = useGripperSafetyCommand(hardwareSide, issueManualGripperMove)
   const canCommandGripper = !blockReason
   const gapMinKey = side === 'left' ? 'leftGapMinMm' : 'rightGapMinMm'
@@ -108,22 +144,36 @@ export function GripperCard({
   }
   const teleopPort = fallbackTeleopPort
   const teleopPortSummary = `${teleopPort.port ?? '-'} / slave ${teleopPort.slaveId ?? '-'}`
-  const teleopPortDetail = `${teleopPort.baudrate ?? config.gripper.baudrate} baud · HAL-native 夹爪遥操作串口`
+  const teleopPortDetail = usePgea
+    ? `${teleopPort.baudrate ?? config.gripper.baudrate} baud · Modbus RTU (pyserial)`
+    : `${teleopPort.baudrate ?? config.gripper.baudrate} baud · HAL-native 夹爪遥操作串口`
   const teleopRunSummary = halNativeGripperTeleop
     ? teleopRunning
       ? '随 Omega.7 自动遥操作'
       : '等待主手连接'
-    : gripperEnabled
-      ? '已使能'
-      : '未使能'
-  const teleopRunDetail = halNativeGripperTeleop ? '主手连接后 HAL-native 会自动接管夹爪' : '等待 Omega.7 夹爪输入'
-  const gripperPortTone: InlineStatusTone = 'pending'
-  const gripperRunTone: InlineStatusTone = teleopRunning ? 'ok' : 'pending'
-  const gripperHasTeleopError = false
-  const gripperErrorDetail = ''
-  const gripperCardState: ConnectionState = halNativeGripperTeleop
-    ? teleopRunning ? 'ok' : 'pending'
-    : config.gripper[enabledKey] ? 'ok' : 'pending'
+    : sideStatus?.disableLatched
+      ? '已锁存断使能'
+      : gripperEnabled
+        ? '已请求使能'
+        : '已请求断使能'
+  const teleopRunDetail = halNativeGripperTeleop
+    ? '主手连接后 HAL-native 会自动接管夹爪'
+    : '断使能后锁存，需显式使能才能响应开合命令'
+  const gripperPortTone: InlineStatusTone = sideStatus?.ok === true ? 'ok' : sideStatus?.ok === false ? 'error' : 'pending'
+  const gripperRunTone: InlineStatusTone = halNativeGripperTeleop ? (teleopRunning ? 'ok' : 'pending') : (gripperEnabled && !sideStatus?.disableLatched ? 'ok' : 'pending')
+  const gripperHasTeleopError = Boolean(usePgea && (sideStatus?.errorCode || thermalState === 'critical'))
+  const gripperErrorDetail = sideStatus?.message ?? ''
+  const gripperCardState: ConnectionState = usePgea
+    ? thermalState === 'critical' || sideStatus?.ok === false
+      ? 'error'
+      : thermalState === 'derated' || thermalState === 'warning' || sideStatus?.disableLatched
+        ? 'warn'
+        : gripperEnabled && sideStatus?.ok === true
+          ? 'ok'
+          : 'pending'
+    : halNativeGripperTeleop
+      ? teleopRunning ? 'ok' : 'pending'
+      : config.gripper[enabledKey] ? 'ok' : 'pending'
   // 三套语义分开展示：请求启停 ≠ 命令进度 ≠ 反馈健康。
   const gripperControlLabel = '请求启停'
   const gripperControlValue = gripperDisplay.requestLabel
@@ -141,28 +191,43 @@ export function GripperCard({
       ],
       proposed: [
         { label: '目标开合', value: `${config.gripper[targetKey].toFixed(1)} mm` },
-        { label: '命令力限制', value: `≤${config.gripper.commandForceLimitN.toFixed(1)} N` },
+        usePgea
+          ? { label: '力/速参数', value: `力 ${forcePct}% · 速 ${speedPct}%` }
+          : { label: '命令力限制', value: `≤${config.gripper.commandForceLimitN.toFixed(1)} N` },
       ],
       confirmText: '确认执行',
-     onConfirm: () => { sendCommand('target', Math.max(config.gripper[targetKey], protectedMinGapMm)) },
+      onConfirm: () => {
+        sendCommand(
+          'target',
+          Math.max(config.gripper[targetKey], protectedMinGapMm),
+          usePgea ? { forcePct, speedPct } : undefined,
+        )
+      },
     })
   return (
     <HardwareConfigCard
       id={id}
       focusHash={focusHash}
       icon={<Hand size={20} />}
-      title={`${operatorLabel}夹爪 · EPG006`}
-      subtitle={`RS485 / pyserial · ${config.gripper[portKey]} · 从站 ${config.gripper[slaveKey]}`}
+      title={`${operatorLabel}夹爪 · ${modelName}`}
+      subtitle={`RS485 / ${usePgea ? 'Modbus RTU pyserial' : 'HAL-native'} · ${config.gripper[portKey]} · 从站 ${config.gripper[slaveKey]}`}
       state={gripperCardState}
       badges={
         <>
-          <UiTag tone="processing">0-26 mm</UiTag>
-          <UiTag tone="warning">力传感待确认</UiTag>
+          <UiTag tone="processing">{`0-${strokeMm} mm`}</UiTag>
+          {usePgea ? (
+            <UiTag tone={thermalTone === 'ok' ? 'success' : thermalTone === 'error' ? 'error' : 'warning'}>
+              {typeof sideStatus?.motorTempC === 'number' ? `${sideStatus.motorTempC.toFixed(1)}°C · ${thermalLabel}` : thermalLabel}
+            </UiTag>
+          ) : (
+            <UiTag tone="warning">力传感待确认</UiTag>
+          )}
           <UiTag tone={gripperDisplay.requestTone}>{gripperDisplay.requestLabel}</UiTag>
           {gripperDisplay.commandLabel && (
             <span role="status" aria-label={`${operatorLabel}夹爪命令进度`}>{gripperDisplay.commandLabel}</span>
           )}
           <UiTag tone={gripperDisplay.feedbackTone}>{gripperDisplay.feedbackLabel}</UiTag>
+          {usePgea && sideStatus?.disableLatched && <UiTag tone="warning">已锁存断使能</UiTag>}
           {halNativeGripperTeleop && <UiTag tone={teleopRunning ? 'success' : 'processing'}>HAL-native 接管</UiTag>}
         </>
       }
@@ -175,13 +240,51 @@ export function GripperCard({
             <span>配置保存到后端；下方按钮会通过 RS485 下发夹爪命令</span>
           </div>
           <div className="hardware-form-grid hardware-form-grid-compact ui-form">
+            <UiField label="夹爪驱动">
+              <UiSelect
+                value={config.gripper.driver ?? 'pgea'}
+                options={[
+                  { value: 'pgea', label: 'PGEA-2-10-O-S (pyserial)' },
+                  { value: 'jodell', label: 'Jodell EPG26-006 (HAL)' },
+                ]}
+                onChange={(value) => {
+                  const nextDriver = value === 'jodell' ? 'jodell' : 'pgea'
+                  const nextStroke = nextDriver === 'pgea' ? 10 : 26
+                  updateConfig({
+                    gripper: {
+                      ...config.gripper,
+                      driver: nextDriver,
+                      model: nextDriver === 'pgea' ? 'PGEA-2-10-O-S' : 'EPG26-006',
+                      strokeMm: nextStroke,
+                      targetLeftMm: Math.min(config.gripper.targetLeftMm, nextStroke),
+                      targetRightMm: Math.min(config.gripper.targetRightMm, nextStroke),
+                    },
+                    storage: {
+                      ...config.storage,
+                      recordStartGripperMm: nextStroke,
+                    },
+                  })
+                }}
+              />
+            </UiField>
             <UiField label="COM 口">
               <UiInput value={config.gripper[portKey]} onChange={(event) => updateConfig({ gripper: { ...config.gripper, [portKey]: event.target.value } })} />
             </UiField>
             <UiField label="波特率"><UiNumber value={config.gripper.baudrate} onChange={(value) => updateConfig({ gripper: { ...config.gripper, baudrate: Number(value ?? 115200) } })} /></UiField>
-            <UiField label="从站地址"><UiNumber value={config.gripper[slaveKey]} onChange={(value) => updateConfig({ gripper: { ...config.gripper, [slaveKey]: Number(value ?? sideSpec.gripperSlaveId) } })} /></UiField>
-            <UiField label="行程 mm"><UiNumber value={config.gripper.strokeMm} onChange={(value) => updateConfig({ gripper: { ...config.gripper, strokeMm: Number(value ?? 26) } })} /></UiField>
-            <UiField label="命令力限制 N"><UiNumber min={0} max={8} value={config.gripper.commandForceLimitN} onChange={(value) => updateConfig({ gripper: { ...config.gripper, commandForceLimitN: Number(value ?? 8) } })} /></UiField>
+            <UiField label="从站地址"><UiNumber value={config.gripper[slaveKey]} onChange={(value) => updateConfig({ gripper: { ...config.gripper, [slaveKey]: Number(value ?? (usePgea ? 1 : sideSpec.gripperSlaveId)) } })} /></UiField>
+            <UiField label="行程 mm"><UiNumber value={config.gripper.strokeMm} onChange={(value) => updateConfig({ gripper: { ...config.gripper, strokeMm: Number(value ?? (usePgea ? 10 : 26)) } })} /></UiField>
+            {usePgea ? (
+              <>
+                <UiField label="夹持力 % (20-100)">
+                  <UiNumber min={20} max={100} value={forcePct} onChange={(value) => updateConfig({ gripper: { ...config.gripper, forcePct: Math.max(20, Math.min(100, Number(value ?? 20))) } })} />
+                </UiField>
+                <UiField label="运动速度 % (1-100)">
+                  <UiNumber min={1} max={100} value={speedPct} onChange={(value) => updateConfig({ gripper: { ...config.gripper, speedPct: Math.max(1, Math.min(100, Number(value ?? 50))) } })} />
+                </UiField>
+              </>
+            ) : (
+              <UiField label="命令力限制 N"><UiNumber min={0} max={8} value={config.gripper.commandForceLimitN} onChange={(value) => updateConfig({ gripper: { ...config.gripper, commandForceLimitN: Number(value ?? 8) } })} /></UiField>
+            )}
             <UiField label="采样 Hz">
               <UiNumber min={1} max={60} value={config.gripper.sampleHz} onChange={(value) => updateConfig({ gripper: { ...config.gripper, sampleHz: Number(value ?? 30) } })} />
             </UiField>
@@ -203,10 +306,33 @@ export function GripperCard({
             <MetricBox label="反馈健康" value={gripperDisplay.feedbackLabel} tone={gripperDisplay.feedback === 'ok' ? 'ok' : gripperDisplay.feedback === 'unknown' ? 'neutral' : 'warn'} hint="反馈正常 ≠ 已使能" />
             <MetricBox label="当前开度" value={currentText} />
             <MetricBox label="目标开度" value={`${config.gripper[targetKey].toFixed(1)} mm`} />
-            <MetricBox label="Omega.7 映射" value={`${gt[gapMinKey].toFixed(1)}-${gt[gapMaxKey].toFixed(1)} mm`} hint="夹持角 0-0.45 rad" />
             <MetricBox label="ICF 靶保护" value={config.gripper.icfTargetProtectionEnabled ? `${protectedMinGapMm.toFixed(2)} mm` : '关闭'} />
-            <MetricBox label="夹持角力矩反馈" value="手册未给出" hint="EPG006 章节仅确认位置接口" tone="warn" />
-            <MetricBox label="命令侧力限制" value={`≤${config.gripper.commandForceLimitN.toFixed(1)} N`} hint="Omega.7 gripper force 输出上限" />
+            {usePgea ? (
+              <>
+                <MetricBox
+                  label="电机温度"
+                  value={typeof sideStatus?.motorTempC === 'number' ? `${sideStatus.motorTempC.toFixed(1)} °C` : '--'}
+                  hint={thermalLabel}
+                  tone={thermalTone === 'ok' ? 'ok' : 'warn'}
+                />
+                <MetricBox
+                  label="实时电流"
+                  value={typeof sideStatus?.currentMa === 'number' ? `${sideStatus.currentMa.toFixed(0)} mA` : '--'}
+                  hint={sideStatus?.gripStateText || 'PGEA 寄存器 0x0204'}
+                />
+                <MetricBox
+                  label="初始化状态"
+                  value={sideStatus?.initStateText || (sideStatus?.initialized ? '已初始化' : '待初始化')}
+                  hint={`力 ${forcePct}% · 速 ${speedPct}% · 降额 ${config.gripper.derateC ?? 70}°C / 保护 ${config.gripper.releaseC ?? 82}°C`}
+                />
+              </>
+            ) : (
+              <>
+                <MetricBox label="Omega.7 映射" value={`${gt[gapMinKey].toFixed(1)}-${gt[gapMaxKey].toFixed(1)} mm`} hint="夹持角 0-0.45 rad" />
+                <MetricBox label="夹持角力矩反馈" value="手册未给出" hint="EPG006 章节仅确认位置接口" tone="warn" />
+                <MetricBox label="命令侧力限制" value={`≤${config.gripper.commandForceLimitN.toFixed(1)} N`} hint="Omega.7 gripper force 输出上限" />
+              </>
+            )}
           </div>
           <UiSlider min={protectedMinGapMm} max={config.gripper.strokeMm} step={0.1} value={Math.max(config.gripper[targetKey], protectedMinGapMm)} onChange={(value) => setTarget(Number(value))} />
         </div>
@@ -221,12 +347,22 @@ export function GripperCard({
               {gripperEnabled ? '断使能' : '使能'}
             </UiButton>
           )}
+          {usePgea && (
+            <UiButton disabled={!canCommandGripper} onClick={() => sendCommand('initialize', undefined, { fullCalibration: true })}>
+              初始化找零
+            </UiButton>
+          )}
           <UiButton disabled={!canCommandGripper} onClick={requestGripperTarget}>执行目标</UiButton>
           <UiButton disabled={!canCommandGripper} onClick={() => sendCommand('open')}>打开</UiButton>
           <UiButton disabled={!canCommandGripper} onClick={() => sendCommand('close')}>闭合</UiButton>
           <UiButton disabled={!canCommandGripper} icon={<RotateCcw size={15} />} onClick={() => setTargetAndRun('回零', 0)}>
             回零
           </UiButton>
+          {usePgea && (
+            <UiButton icon={<ShieldAlert size={15} />} onClick={() => sendCommand('clear_error')}>
+              清错
+            </UiButton>
+          )}
           <UiButton icon={<Square size={15} />} onClick={() => sendCommand('stop')}>
             停止
           </UiButton>
@@ -322,7 +458,12 @@ export function ManualGripperControl({
   config: AppConfig
   updateConfig: (patch: Partial<AppConfig>) => void
   currentMm: number
-  issueManualGripperMove: (side: RobotSide, command: ManualGripperCommand, targetMm?: number) => void
+  issueManualGripperMove: (
+    side: RobotSide,
+    command: ManualGripperCommand,
+    targetMm?: number,
+    options?: { forcePct?: number; speedPct?: number; fullCalibration?: boolean },
+  ) => void
   requestComparison: (comparison: PendingComparison) => void
 }) {
   const hardwareSide = hardwareSideForOperatorSide(side)
@@ -333,6 +474,8 @@ export function ManualGripperControl({
   const enabledKey = hardwareSide === 'left' ? 'leftEnabled' : 'rightEnabled'
   const gripperEnabled = Boolean(config.gripper[enabledKey])
   const gripperDisplay = useGripperDisplay(hardwareSide)
+  const usePgea = isPgeaGripper(config)
+  const modelName = usePgea ? (config.gripper.model || 'PGEA-2-10-O-S') : 'EPG006'
   const { blockReason, sendCommand } = useGripperSafetyCommand(hardwareSide, issueManualGripperMove)
   const canCommandGripper = !blockReason
   /** 设置当前流程的对应状态。 */
@@ -367,7 +510,7 @@ export function ManualGripperControl({
       <div className="manual-card-head">
         <div>
           <UiTitle level={3}>{operatorLabel}夹爪手动控制</UiTitle>
-          <UiText secondary>{config.gripper[portKey]} · 从站 {config.gripper[slaveKey]} · EPG006</UiText>
+          <UiText secondary>{config.gripper[portKey]} · 从站 {config.gripper[slaveKey]} · {modelName}</UiText>
         </div>
         <UiSpace wrap>
           <UiTag tone={gripperDisplay.requestTone}>{gripperDisplay.requestLabel}</UiTag>
@@ -375,7 +518,7 @@ export function ManualGripperControl({
             <span role="status" aria-label={`${operatorLabel}夹爪命令进度`}>{gripperDisplay.commandLabel}</span>
           )}
           <UiTag tone={gripperDisplay.feedbackTone}>{gripperDisplay.feedbackLabel}</UiTag>
-          <UiTag>0-26 mm</UiTag>
+          <UiTag>{`0-${config.gripper.strokeMm} mm`}</UiTag>
         </UiSpace>
       </div>
       <div className="manual-gripper-body">

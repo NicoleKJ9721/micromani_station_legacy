@@ -5,7 +5,8 @@
  * 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
  */
 import type { CSSProperties } from 'react'
-import { microscopeFps } from '../../data'
+import { microscopeCaptureFps } from '../../data'
+import { useTelemetryStore } from '../../stores/telemetry'
 import type { RecordQualityAssessment, RecordQualityReport } from '../../types'
 import { UiButton, UiText } from '../ui'
 
@@ -76,7 +77,9 @@ export default function QualityReportModal({
   onReRecord,
   onAccept,
 }: QualityReportModalProps) {
+  const config = useTelemetryStore((state) => state.config)
   if (!open || !report) return null
+  const targetMicroscopeFps = report.microscopeCaptureFps ?? microscopeCaptureFps(config)
   const recommendation = recommendationFor(report)
   const recommendationInfo = recommendationText(recommendation)
   const lateRate = report.qualityAssessment?.lateRate ?? report.lateFrames / Math.max(1, report.frameCount)
@@ -94,7 +97,7 @@ export default function QualityReportModal({
   const minFps = cameraFps.length ? Math.min(...cameraFps) : null
   const standardDetail = minFps === null ? '帧率未提供' : `最低 ${minFps.toFixed(1)} FPS（${minFps < 20 ? '低于20，需重录' : minFps < 25 ? '低于25，需复核' : '正常'}）`
   const fpsDetail = typeof microscope === 'number'
-    ? `${standardDetail}；显微最低 ${microscope.toFixed(1)} FPS（目标 ${microscopeFps}）`
+    ? `${standardDetail}；显微最低 ${microscope.toFixed(1)} FPS（目标 ${targetMicroscopeFps}）`
     : standardDetail
   const reasons = report.qualityAssessment?.reasons?.map((reason) => reason.message) ?? []
   const rawWarnings = report.warnings.filter((warning) => !reasons.includes(warning))

@@ -199,6 +199,8 @@ function formatManualAction(action: ManualControlAction) {
     home: '回零',
     target: `目标 ${action.targetMm.toFixed(1)}mm`,
     stop: '停止',
+    initialize: '初始化',
+    clear_error: '清错',
   }
   return `${side} ${commandText[action.command]}`
 }

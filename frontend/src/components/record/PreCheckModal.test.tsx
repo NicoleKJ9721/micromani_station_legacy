@@ -26,6 +26,7 @@ function makeReadyForRecordPrecheck() {
       ...structuredClone(defaultConfig),
       teleop: {
         ...structuredClone(defaultConfig.teleop),
+        source: 'omega7',
         leftConnected: false,
         rightConnected: true,
       },

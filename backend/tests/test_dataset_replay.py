@@ -36,7 +36,7 @@ def setup_replay(tmp_path, monkeypatch):
     config['motion']['origin'].update(valid=True, leftValid=True, rightValid=True, leftPulse=[0.]*6, rightPulse=[0.]*6)
     config['motion']['rotationWorkLimits']['enabled'] = False
     config['teleop'].update(leftEnabledAxes=[True]*6, rightEnabledAxes=[True]*6)
-    config['gripper'].update(leftEnabled=True, rightEnabled=True, icfTargetProtectionEnabled=False)
+    config['gripper'].update(driver='jodell', strokeMm=26.0, processWorkersEnabled=True, leftEnabled=True, rightEnabled=True, icfTargetProtectionEnabled=False)
     monkeypatch.setattr(svc.settings, 'get_config', lambda: deepcopy(config))
     rows = [{'frame_index': i, 'timestamp': i / 30, 'action': [0.]*14, 'observation.state': [0.]*14} for i in range(3)]
     data = {'fps': 30, 'rows': rows, 'dataContract': data_contract_metadata(), 'episode': {

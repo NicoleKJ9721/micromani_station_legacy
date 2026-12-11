@@ -38,7 +38,17 @@ def _default_motion_axis_enabled_confirmed() -> dict[ManualSide, list[bool]]:
     return {"left": [False] * 6, "right": [False] * 6}
 ManualAxis = Literal["X", "Y", "Z", "Roll", "Pitch", "Yaw"]
 ManualSpeedMode = Literal["fine", "medium", "coarse"]
-ManualGripperCommand = Literal["enable", "disable", "open", "close", "home", "target", "stop"]
+ManualGripperCommand = Literal[
+    "enable",
+    "disable",
+    "open",
+    "close",
+    "home",
+    "target",
+    "stop",
+    "initialize",
+    "clear_error",
+]
 
 
 class ApiEnvelope(BaseModel):
@@ -119,6 +129,7 @@ class TelemetryFrame(BaseModel):
     forceRight: list[float] = Field(min_length=6, max_length=6)
     forceStatus: dict[str, Any] = Field(default_factory=dict)
     gripperStatus: dict[str, Any] = Field(default_factory=dict)
+    picoTeleop: dict[str, Any] = Field(default_factory=dict)
     dangerIndex: float
     recording: bool
     episodeCount: int
@@ -228,6 +239,9 @@ class GripperCommandRequest(BaseModel):
     command: ManualGripperCommand
     targetMm: float | None = None
     forceLimitN: float | None = None
+    forcePct: int | None = None
+    speedPct: int | None = None
+    fullCalibration: bool = False
 
 
 class SettingsCommandRequest(BaseModel):

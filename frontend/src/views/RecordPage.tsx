@@ -10,6 +10,7 @@ import EpisodeControlPanel from '../components/record/EpisodeControlPanel'
 import EpisodeHistoryCard from '../components/record/EpisodeHistoryCard'
 import HardwareStatusCard from '../components/record/HardwareStatusCard'
 import KalmanFilterCard from '../components/record/KalmanFilterCard'
+import PicoTeleopQuickCard from '../components/record/PicoTeleopQuickCard'
 import PreCheckModal from '../components/record/PreCheckModal'
 import QualityReportModal from '../components/record/QualityReportModal'
 import RecordTelemetryPanel from '../components/record/RecordTelemetryPanel'
@@ -121,6 +122,7 @@ export default function RecordPage() {
         <div className="record-page-side">
           <SafetyMonitorCard />
           <HardwareStatusCard />
+          <PicoTeleopQuickCard />
           <EpisodeHistoryCard />
           <KalmanFilterCard />
         </div>

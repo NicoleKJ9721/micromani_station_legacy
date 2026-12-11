@@ -29,8 +29,10 @@ import { numberArrayEqual, teleopHandFrameEqual, teleopHandFrameSlice, useFrameF
 import { reportedForceDanger } from '../forceDisplay'
 import { normalizeConfig, queueSettingsWrite, useTelemetryStore } from '../stores/telemetry'
 import { canAcknowledgeControlSafety } from '../utils/controlSafety'
+import { isPgeaGripper } from '../data'
 import { GripperCard } from './settings/GripperCards'
 import { MotionCard } from './settings/MotionCards'
+import { PicoTeleopCard } from './settings/PicoTeleopCard'
 import { TeleopHandCard } from './settings/TeleopHandCard'
 import { MicroscopeCameraCard } from './settings/MicroscopeCameraCard'
 import { CameraCard } from './settings/CameraCard'
@@ -73,6 +75,7 @@ const hashLabels: Record<string, string> = {
   'force-grippers': '双侧夹爪力感知',
   'gripper-left': '左夹爪',
   'gripper-right': '右夹爪',
+  'teleop-pico': 'PICO-4 遥操作',
   'teleop-left': '左 Omega.7',
   'teleop-right': '右 Omega.7',
   manual: '手动控制',
@@ -404,7 +407,20 @@ export function SettingsView() {
         <section className="hardware-settings-page">
           <div className="module-group">
             <div className="module-group-head">
-              Omega.7 主手
+              PICO-4 双手柄遥操作
+              <small>XRoboToolkit SDK 优先 · 轻量 6-DoF · 5 档调速 · 抗抖滤波</small>
+            </div>
+            <PicoTeleopCard
+              config={config}
+              picoTeleop={teleopFrame.picoTeleop}
+              updateConfig={updateConfig}
+              focusHash={focusHash}
+              injectLog={injectLog}
+            />
+          </div>
+          <div className="module-group">
+            <div className="module-group-head">
+              Omega.7 主手（兼容保留）
               <small>SDK 连接 · 映射与力反馈</small>
             </div>
             <div className="hardware-settings-grid">
@@ -426,7 +442,7 @@ export function SettingsView() {
           <div className="module-group">
             <div className="module-group-head">
               夹爪
-              <small>EPG006 串口 · Omega.7 夹爪映射</small>
+              <small>{isPgeaGripper(config) ? 'PGEA-2-10-O-S (RS485 pyserial) · 0–10 mm · 热保护' : 'EPG006 串口 · Omega.7 夹爪映射'}</small>
             </div>
             <div className="hardware-settings-grid">
               {sideOrder.map((side) => (

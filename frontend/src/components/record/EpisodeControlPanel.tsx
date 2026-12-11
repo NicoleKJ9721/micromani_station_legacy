@@ -8,7 +8,7 @@ import { ParticipationSelector } from '../ParticipationSelector'
  */
 import { Crosshair } from 'lucide-react'
 import React from 'react'
-import { hardwareSideForOperatorSide } from '../../data'
+import { gripperStartOpenTargetMm, hardwareSideForOperatorSide } from '../../data'
 import { motionSideReturnOriginReady } from '../../motionReturnReady'
 import { useTelemetryStore } from '../../stores/telemetry'
 import { UiButton, UiCard, UiProgress, UiSpin } from '../ui'
@@ -49,8 +49,8 @@ const HINTS = [
 const formatTime = (s: number) =>
   `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`
 
-// 录制起点检查要求夹爪目标与实际开口接近 26 mm；低于此值时开始前弹窗提示张开。
-const GRIPPER_START_OPEN_MM = 25
+// 录制起点检查要求夹爪目标与实际开口接近配置的起始开度（PGEA 默认 10 mm，Jodell 默认 26 mm），低于目标 -1 mm 时先弹窗提示张开。
+const GRIPPER_START_TOLERANCE_MM = 1
 
 interface EpisodeControlPanelProps {
   onStartSession: () => void
@@ -85,14 +85,17 @@ export default function EpisodeControlPanel({ onStartSession }: EpisodeControlPa
   const resetReady = useTelemetryStore((s) => s.recordSession.resetReady)
   const returnOriginInFlight = useTelemetryStore((s) => s.recordSession.returnOriginInFlight)
   const [pendingOriginSide, setPendingOriginSide] = React.useState<'left' | 'right' | null>(null)
+  const config = useTelemetryStore((s) => s.config)
+  const gripperStartTargetMm = gripperStartOpenTargetMm(config)
+  const gripperStartOpenThresholdMm = Math.max(0, gripperStartTargetMm - GRIPPER_START_TOLERANCE_MM)
   const gripperPositions = useTelemetryStore((s) => s.frame.gripperPositions)
   const issueManualGripperMove = useTelemetryStore((s) => s.issueManualGripperMove)
   const [gripperPrompt, setGripperPrompt] = React.useState<'start' | 'skip' | null>(null)
-  // 后端要求参与夹爪起点接近 26 mm；开始前先提示张开，免得到遥操作页手动张开再回来。
+  // 后端要求参与夹爪起点接近配置目标开度（PGEA 为 10 mm / Jodell 为 26 mm）；开始前先提示张开。
   const gripperMm = (side: 'left' | 'right') => gripperPositions[hardwareSideForOperatorSide(side) === 'left' ? 0 : 1]
   const closedGrippers = participation.grippers.filter((side) => {
     const mm = gripperMm(side)
-    return typeof mm === 'number' && mm >= 0 && mm < GRIPPER_START_OPEN_MM
+    return typeof mm === 'number' && mm >= 0 && mm < gripperStartOpenThresholdMm
   })
   const runStartAction = (action: 'start' | 'skip') => (action === 'start' ? onStartSession() : skipRecordReset())
   const guardGripperOpen = (action: 'start' | 'skip') => {
@@ -110,7 +113,7 @@ export default function EpisodeControlPanel({ onStartSession }: EpisodeControlPa
       <div>{startError}</div>
       {participation.grippers.length > 0 && (
         <div style={{ marginTop: 6 }}>
-          <div style={{ fontSize: 11, marginBottom: 4 }}>夹爪要张开到 26 mm；主手夹爪也要完全张开，再点开始。</div>
+          <div style={{ fontSize: 11, marginBottom: 4 }}>夹爪要张开到 {gripperStartTargetMm} mm；遥操作夹爪输入也要完全张开，再点开始。</div>
           <UiButton
             block
             onClick={() => participation.grippers.forEach((side) => issueManualGripperMove(hardwareSideForOperatorSide(side), 'open'))}
@@ -299,7 +302,7 @@ export default function EpisodeControlPanel({ onStartSession }: EpisodeControlPa
           <div role="dialog" aria-modal="true" aria-label="夹爪未张开" style={{ background: 'var(--color-bg-card)', borderRadius: 8, padding: 16, width: 320, boxShadow: '0 6px 24px rgba(0,0,0,0.2)' }}>
             <strong style={{ display: 'block', marginBottom: 8 }}>夹爪未张开</strong>
             <div style={{ fontSize: 12, marginBottom: 12 }}>
-              录制起点要求夹爪张开到 26 mm：
+              录制起点要求夹爪张开到 {gripperStartTargetMm} mm：
               {participation.grippers.map((side) => {
                 const mm = gripperMm(side)
                 return (

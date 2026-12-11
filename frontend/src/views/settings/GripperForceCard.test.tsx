@@ -23,9 +23,18 @@ function renderCard(config: AppConfig, status: GripperStatus) {
   return { updateConfig, view, card: within(document.getElementById('force-gripper-left')!) }
 }
 
+function jodellDefaultConfig(): AppConfig {
+  const config = structuredClone(defaultConfig)
+  config.gripper.driver = 'jodell'
+  config.gripper.leftSlaveId = 10
+  config.gripper.rightSlaveId = 9
+  config.gripper.strokeMm = 26
+  return config
+}
+
 describe('Jodell 夹爪力感知卡', () => {
   it('显示硬件右侧的读数和采样统计；未标定时不换算牛顿，力限制开关不可开启', () => {
-    const config = structuredClone(defaultConfig)
+    const config = jodellDefaultConfig()
     config.gripper.rightEnabled = true
     const { card } = renderCard(config, statusWith(sampleOf({ currentRaw: 200, gGTO: 1, gOBJ: 2, positionRaw: 128 })))
     const readings = card.getByLabelText('左臂夹爪当前读数')
@@ -44,7 +53,7 @@ describe('Jodell 夹爪力感知卡', () => {
   })
 
   it('有匹配标定时估算夹持力并给出 rFC 对应的牛顿值', () => {
-    const config = structuredClone(defaultConfig)
+    const config = jodellDefaultConfig()
     config.gripper.rightEnabled = true
     config.gripper.forceCalibration = {
       applyCommandForceLimit: false, left: null, right: calibrationOf({ port: 'COM9', slaveId: 9 }),
@@ -104,8 +113,9 @@ it('COM9 官方采集与 COM8 的 HAL 电流同时显示，各自标注单位与
   const capture = { port: 'COM9', slaveId: 9, file: 'EPG.csv', sampledAt: Date.now(), live: true,
     samples: [['16:36:59.975', 242, 116, 0] as [string, number, number, number]] }
   const status = { sides: { left: { sample: sampleOf({ currentRaw: 37 }) } } }
+  const jodellCfg = jodellDefaultConfig()
   render(<>{(['left', 'right'] as const).map(side => <GripperForceCard key={side} side={side}
-    gripperStatus={status} config={defaultConfig} updateConfig={vi.fn()} focusHash="" capture={capture} />)}</>)
+    gripperStatus={status} config={jodellCfg} updateConfig={vi.fn()} focusHash="" capture={capture} />)}</>)
   const left = within(document.getElementById('force-gripper-left')!)
   const right = within(document.getElementById('force-gripper-right')!)
   expect(left.getByTestId('jodell-official-chart')).toBeVisible()
@@ -119,7 +129,7 @@ it('COM9 官方采集与 COM8 的 HAL 电流同时显示，各自标注单位与
 it('两侧独立显示 HAL 电流，断样侧不把旧曲线或历史文件当作实时反馈', () => {
   const capture = { port: 'COM9', slaveId: 9, file: 'old.csv', sampledAt: 1, live: false,
     samples: [['17:00:00.000', 9, 173, 0] as [string, number, number, number]] }
-  const config = structuredClone(defaultConfig)
+  const config = jodellDefaultConfig()
   config.gripper.forceCalibration = { applyCommandForceLimit: false, left: calibrationOf(), right: null }
   const cards = (seq: number, valid: boolean) => (['left', 'right'] as const).map(side => (
     <GripperForceCard key={side} side={side} config={config} updateConfig={vi.fn()} focusHash="" capture={capture}

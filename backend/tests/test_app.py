@@ -195,7 +195,10 @@ def test_create_app_exposes_gripper_router(tmp_path: Path) -> None:
     client = TestClient(create_app(tmp_path))
 
     assert client.app.state.gripper_router is not None
-    assert client.app.state.gripper_router.backend_name(client.app.state.settings.get_config()) == "hal_native"
+    cfg = client.app.state.settings.get_config()
+    assert client.app.state.gripper_router.backend_name(cfg) == "pgea_python"
+    cfg["gripper"]["driver"] = "jodell"
+    assert client.app.state.gripper_router.backend_name(cfg) == "hal_native"
 
 
 def test_create_app_exposes_app_services_and_legacy_state_attrs(tmp_path: Path) -> None:
@@ -1544,7 +1547,7 @@ def test_idle_startup_restores_isolated_gripper_feedback(tmp_path, monkeypatch, 
     fake.command = AsyncMock(return_value={})
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_args: fake)
     config = default_config()
-    config["gripper"].update(workerTransport=transport, processWorkersEnabled=enabled)
+    config["gripper"].update(driver="jodell", workerTransport=transport, processWorkersEnabled=enabled)
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     app = create_app(tmp_path)
     monkeypatch.setattr(app.state.teleop_mapper, "stop", AsyncMock())
@@ -1573,7 +1576,7 @@ def test_startup_keeps_existing_controller_and_reads_grippers_if_idle(tmp_path, 
         "gripperCommandWorkerRunning": running, "gripperFeedbackSampling": False}})
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_args: fake)
     config = default_config()
-    config["gripper"].update(workerTransport="modbus", processWorkersEnabled=True)
+    config["gripper"].update(driver="jodell", workerTransport="modbus", processWorkersEnabled=True)
     config["teleop"]["rightConnected"] = True
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     app = create_app(tmp_path)
@@ -1730,6 +1733,7 @@ def test_hardware_status_native_mode_does_not_probe_python_gripper_serial(
     _attach_mock_control_lease(client)
     config = client.get("/api/settings").json()
     config["teleop"]["engine"] = "hal_native"
+    config["gripper"]["driver"] = "jodell"
     assert client.put("/api/settings", json=config).status_code == 200
 
     include_gripper_values: list[bool] = []
@@ -1784,6 +1788,7 @@ def test_native_gripper_status_reuses_supplied_config_off_event_loop(
     app_state = _app_state(client)
     config = client.get("/api/settings").json()
     config["teleop"]["engine"] = "hal_native"
+    config["gripper"]["driver"] = "jodell"
     assert client.put("/api/settings", json=config).status_code == 200
 
     def fake_hardware_status(*, include_gripper: bool = True) -> dict[str, object]:
@@ -1820,6 +1825,7 @@ def test_health_native_mode_does_not_probe_python_gripper_serial(
     _attach_mock_control_lease(client)
     config = client.get("/api/settings").json()
     config["teleop"]["engine"] = "hal_native"
+    config["gripper"]["driver"] = "jodell"
     assert client.put("/api/settings", json=config).status_code == 200
 
     include_gripper_values: list[bool] = []
@@ -3495,6 +3501,7 @@ def test_teleop_logical_connect_keeps_slave_enable_explicit(tmp_path: Path, monk
     client.headers["X-Control-Session"] = session
     assert client.post("/api/motion/safety/acknowledge").status_code == 200
     config = client.get("/api/settings").json()
+    config["teleop"]["source"] = "omega7"
     config["teleop"]["gripperTeleop"]["enabled"] = False
     assert client.put("/api/settings", json=config).status_code == 200
 
@@ -3531,6 +3538,7 @@ def test_teleop_logical_connection_saves_config_off_event_loop(
     client.headers["X-Control-Session"] = session
     assert client.post("/api/motion/safety/acknowledge").status_code == 200
     config = client.get("/api/settings").json()
+    config["teleop"]["source"] = "omega7"
     config["teleop"]["gripperTeleop"]["enabled"] = False
     assert client.put("/api/settings", json=config).status_code == 200
     calls: list[bool] = []
@@ -3723,6 +3731,7 @@ def test_real_record_session_requires_hardware_recognition_before_start(
     _attach_mock_control_lease(client)
     config = client.get("/api/settings").json()
     config["teleop"]["engine"] = "hal_native"
+    config["gripper"]["driver"] = "jodell"
     client.app.state.settings.save_config(config)
     start_calls: list[str] = []
     include_gripper_values: list[bool] = []
@@ -3800,6 +3809,7 @@ def test_native_record_session_rejects_failed_hal_native_gripper_status(
     _attach_mock_control_lease(client)
     config = client.get("/api/settings").json()
     config["teleop"]["engine"] = "hal_native"
+    config["gripper"]["driver"] = "jodell"
     client.app.state.settings.save_config(config)
     client.app.state.teleop_mapper._native_status_cache = {
         "running": True,
@@ -3879,6 +3889,9 @@ def test_native_teleop_connect_sends_hal_native_gripper_config_without_python_pr
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_: fake_hal)
     with TestClient(create_app(tmp_path)) as client:
         config = client.app.state.settings.get_config()
+        config["teleop"]["source"] = "omega7"
+        config["teleop"]["gripperTeleop"]["enabled"] = True
+        config["gripper"]["driver"] = "jodell"
         config["motion"]["origin"].update(valid=True, leftValid=True, rightValid=True)
         client.app.state.settings.save_config(config, emit_log=False)
         from backend.tests.test_control_watchdog import confirm_mock_browser_lease
@@ -3917,7 +3930,9 @@ def test_teleop_connect_rejects_hand_when_last_read_timed_out(
     fake = FakeHal()
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_: fake)
     client = TestClient(create_app(tmp_path))
-    config = client.app.state.settings.get_config(); config["motion"]["origin"].update(valid=True,leftValid=True,rightValid=True)
+    config = client.app.state.settings.get_config()
+    config["teleop"]["source"] = "omega7"
+    config["motion"]["origin"].update(valid=True, leftValid=True, rightValid=True)
     client.app.state.settings.save_config(config, emit_log=False)
     from backend.tests.test_control_watchdog import confirm_mock_browser_lease
     session = asyncio.run(confirm_mock_browser_lease(client.app.state.control_watchdog)); client.headers["X-Control-Session"] = session
@@ -3942,7 +3957,9 @@ def test_teleop_connect_rejects_unavailable_hal_synchronously(
             raise AssertionError(f"unexpected command {name}")
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_: BlockingHal())
     client = TestClient(create_app(tmp_path))
-    config = client.app.state.settings.get_config(); config["motion"]["origin"].update(valid=True,leftValid=True,rightValid=True)
+    config = client.app.state.settings.get_config()
+    config["teleop"]["source"] = "omega7"
+    config["motion"]["origin"].update(valid=True, leftValid=True, rightValid=True)
     client.app.state.settings.save_config(config, emit_log=False)
     from backend.tests.test_control_watchdog import confirm_mock_browser_lease
     session = asyncio.run(confirm_mock_browser_lease(client.app.state.control_watchdog)); client.headers["X-Control-Session"] = session
@@ -3980,6 +3997,7 @@ def test_native_teleop_connect_rejects_missing_mapped_work_origin_before_logical
     session = asyncio.run(confirm_mock_browser_lease(client.app.state.control_watchdog))
     client.headers["X-Control-Session"] = session
     config = client.app.state.settings.get_config()
+    config["teleop"]["source"] = "omega7"
     config["teleop"]["engine"] = "hal_native"
     config["teleop"]["swapTeleopChannels"] = True
     config["motion"]["origin"]["rightValid"] = False
@@ -4080,7 +4098,9 @@ def test_teleop_logical_connect_does_not_return_to_work_origin(tmp_path: Path, m
     fake_hal = FakeHal()
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_: fake_hal)
     with TestClient(create_app(tmp_path)) as client:
-        config = client.app.state.settings.get_config(); config["motion"]["origin"].update(valid=True,leftValid=True,rightValid=True)
+        config = client.app.state.settings.get_config()
+        config["teleop"]["source"] = "omega7"
+        config["motion"]["origin"].update(valid=True, leftValid=True, rightValid=True)
         client.app.state.settings.save_config(config, emit_log=False)
         from backend.tests.test_control_watchdog import confirm_mock_browser_lease
         session = asyncio.run(confirm_mock_browser_lease(client.app.state.control_watchdog)); client.headers["X-Control-Session"] = session
@@ -6573,6 +6593,8 @@ def test_acknowledge_safety_clears_latch_without_restoring_servos_or_moving_orig
     client.app.state.telemetry.set_motion_axis_enabled("left", [True, False, True, False, False, False])
     client.app.state.telemetry.set_motion_axis_enabled("right", [True, True, False, False, False, False])
     config = client.app.state.settings.get_config()
+    config["gripper"]["driver"] = "jodell"
+    config["gripper"]["processWorkersEnabled"] = True
     config["gripper"]["workerTransport"] = "modbus" if modbus else "dll"
     config["motion"]["origin"] = {
         "valid": True,
@@ -6720,6 +6742,7 @@ def test_teleop_connect_rejects_stale_cached_motion_state_and_never_enables_slav
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_: fake)
     client = TestClient(create_app(tmp_path))
     config = client.app.state.settings.get_config()
+    config["teleop"]["source"] = "omega7"
     config["motion"]["origin"].update(valid=True, leftValid=True, rightValid=True)
     client.app.state.settings.save_config(config, emit_log=False)
     from backend.tests.test_control_watchdog import confirm_mock_browser_lease
@@ -6788,6 +6811,7 @@ def test_teleop_connect_accepts_recent_cached_controller_sample(
     monkeypatch.setattr("backend.app.make_hal_client", lambda *_: fake)
     client = TestClient(create_app(tmp_path))
     config = client.app.state.settings.get_config()
+    config["teleop"]["source"] = "omega7"
     config["motion"]["origin"].update(valid=True, leftValid=True, rightValid=True)
     client.app.state.settings.save_config(config, emit_log=False)
     from backend.tests.test_control_watchdog import confirm_mock_browser_lease

@@ -81,6 +81,9 @@ def test_tare_rejects_active_motion_sources_without_reaching_hal(tmp_path, monke
 def test_tare_requires_new_stopped_feedback_for_commanded_gripper(tmp_path, monkeypatch, gobj, fresh, allowed):
     monkeypatch.setenv("APPSTATION_HAL_MODE", "test")
     app = create_app(tmp_path)
+    cfg = app.state.settings.get_config()
+    cfg["gripper"].update(driver="jodell", strokeMm=26.0)
+    app.state.settings.save_config(cfg, emit_log=False)
     calls = []
     async def command(name, payload):
         calls.append(name)

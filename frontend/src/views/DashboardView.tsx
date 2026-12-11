@@ -4,15 +4,15 @@
  * 先看：diagnosticState → cameraByKey → forceMagnitude → stateText。
  * 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
  */
-import { Bot, Camera, Cpu, Gamepad2, Hand, MapPinned, RadioTower, ShieldCheck, Waves } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { Bot, Camera, Cpu, Gamepad2, Hand, MapPinned, Microscope, RadioTower, ShieldCheck, Waves } from 'lucide-react'
+import { useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { CameraPreview } from '../components/CameraPreview'
 import { AxisGroupChart, ForceChart } from '../components/Charts'
 import { forceChannelLevel, forceChannelLimits, forceFeedbackLive, forceSampleReady, formatForceReadout, isForceVoltage, reportedForceDanger } from '../forceDisplay'
 import { MetricPill } from '../components/MetricPill'
-import { UiSpace, UiTag, UiText } from '../components/ui'
-import { armHardwareSpecs, forceChannels, forceSensorModelLabel, hardwareSideForOperatorSide } from '../data'
+import { UiButton, UiSpace, UiTag, UiText } from '../components/ui'
+import { armHardwareSpecs, forceChannels, forceSensorModelLabel, hardwareSideForOperatorSide, isPgeaGripper, isPicoTeleop, microscopeCaptureFps } from '../data'
 import { numberArrayEqual, useFrameField } from '../stores/frameSelectors'
 import { useTelemetryStore } from '../stores/telemetry'
 import { teleopHandState, teleopHandValue, teleopPairState, teleopPairValue } from '../teleopStatus'
@@ -113,13 +113,28 @@ function DeviceChip({
 /** 渲染当前界面单元，并连接所需数据。 */
 function GlobalHardwarePanel({ diagnostics }: { diagnostics: DiagnosticItem[] }) {
   const navigate = useNavigate()
+  const [showMicroscopeRoi, setShowMicroscopeRoi] = useState(false)
+  const config = useTelemetryStore((state) => state.config)
   const halOk = useTelemetryStore((state) => state.frame.halOk)
   const dangerIndex = useTelemetryStore(reportedForceDanger)
   const wsHz = useTelemetryStore((state) => state.frame.resource.wsHz)
   const forceStatus = useTelemetryStore((state) => state.frame.forceStatus)
+  const picoTeleop = useTelemetryStore((state) => state.frame.picoTeleop)
   const globalCamera = useTelemetryStore((state) => state.frame.cameras.find((camera) => camera.key === 'global'))
+  const microscopeCamera = useTelemetryStore((state) => state.frame.cameras.find((camera) => camera.key === 'microscope'))
   const teleopHands = useTelemetryStore((state) => state.frame.teleopHands)
+  const usePico = isPicoTeleop(config)
   const omegaState = teleopPairState({ teleopHands } as TelemetryFrame, diagnostics)
+  const picoTeleopState: ConnectionState = !picoTeleop
+    ? 'pending'
+    : picoTeleop.estopLatched || picoTeleop.forceLatched || Boolean(picoTeleop.error)
+      ? 'error'
+      : picoTeleop.running && picoTeleop.connected && !picoTeleop.watchdogTripped
+        ? 'ok'
+        : picoTeleop.running
+          ? 'warn'
+          : 'pending'
+  const teleopOverallState = usePico ? picoTeleopState : omegaState
   const live = useTelemetryStore(forceFeedbackLive)
   const wsLive = useTelemetryStore((state) => state.telemetryLink.state === 'live' && state.frame.wsOk)
   const pico = useTelemetryStore((state) => state.picoConnection)
@@ -129,8 +144,14 @@ function GlobalHardwarePanel({ diagnostics }: { diagnostics: DiagnosticItem[] })
   const safetyKnown = dangerIndex !== null
   const safetyState: ConnectionState = safetyLatched || requested ? 'error' : !safetyKnown ? 'pending' : dangerIndex >= 1 ? 'error' : dangerIndex > 0.7 ? 'warn' : 'ok'
   const safetyText = safetyLatched ? (live ? '安全锁存' : '上次反馈已锁存') : requested ? '已请求急停' : safetyKnown ? dangerIndex.toFixed(2) : '不可用'
- /** 描述当前方法的功能边界。 */
- const go = (hash: string) => navigate(`/settings#${hash}`)
+  const microscopeEnabled = Boolean(config.cameras.microscopeEnabled)
+  const microscopeRoiEnabled = microscopeEnabled && config.cameras.microscopeRoiEnabled !== false
+  const microFps = microscopeCaptureFps(config)
+  const displayMicroscopeCamera = microscopeCamera ?? (microscopeEnabled
+    ? { key: 'microscope' as const, label: '显微相机', fps: 0, timestampSkewMs: 0, frameAgeMs: 0, health: 'pending' as const }
+    : undefined)
+  /** 描述当前方法的功能边界。 */
+  const go = (hash: string) => navigate(`/settings#${hash}`)
 
   return (
     <section className="hardware-panel global-hardware-panel">
@@ -139,12 +160,40 @@ function GlobalHardwarePanel({ diagnostics }: { diagnostics: DiagnosticItem[] })
         <UiSpace size={6} wrap>
           <MetricPill state={halState} label="HAL" />
           <MetricPill state={globalCamera?.health ?? 'pending'} label="全局相机" />
-          <MetricPill state={omegaState} label="主手" />
+          {microscopeEnabled && <MetricPill state={displayMicroscopeCamera?.health ?? 'pending'} label={`显微 ${microFps}Hz`} />}
+          <MetricPill state={teleopOverallState} label={usePico ? 'PICO-4' : '主手'} />
           <MetricPill state={safetyState} label={`Safety ${safetyText}`} />
+          {microscopeRoiEnabled && (
+            <UiButton onClick={() => setShowMicroscopeRoi((v) => !v)}>
+              <Microscope size={13} />
+              {showMicroscopeRoi ? '显微全局' : '显微局部 ROI'}
+            </UiButton>
+          )}
         </UiSpace>
       </div>
-      <div className="global-hardware-layout">
-        {globalCamera && <CameraPreview camera={globalCamera} compact onClick={() => go('camera-global')} />}
+      <div className={`global-hardware-layout ${displayMicroscopeCamera ? 'global-hardware-layout-dual-cam' : ''}`}>
+        <div className="global-camera-strip">
+          {globalCamera && <CameraPreview camera={globalCamera} compact allowFullscreen onClick={() => go('camera-global')} />}
+          {displayMicroscopeCamera && (
+            <CameraPreview
+              camera={
+                showMicroscopeRoi && microscopeRoiEnabled
+                  ? { ...displayMicroscopeCamera, label: '显微局部缩放 ROI' }
+                  : displayMicroscopeCamera
+              }
+              streamKey={showMicroscopeRoi && microscopeRoiEnabled ? 'microscope_roi' : 'microscope'}
+              streamWidth={showMicroscopeRoi && microscopeRoiEnabled ? 512 : 960}
+              resolution={
+                showMicroscopeRoi && microscopeRoiEnabled
+                  ? `${config.cameras.microscopeRoiSize?.[0] ?? 1024}x${config.cameras.microscopeRoiSize?.[1] ?? 1024} ROI`
+                  : `4K→${config.cameras.microscopeSaveSize ?? '1280x720'}`
+              }
+              compact
+              allowFullscreen
+              onClick={() => go('camera-microscope')}
+            />
+          )}
+        </div>
         <div className="global-hardware-grid">
           <HardwareStatusButton
             label="HAL 通信"
@@ -162,14 +211,33 @@ function GlobalHardwarePanel({ diagnostics }: { diagnostics: DiagnosticItem[] })
             icon={<Camera size={15} />}
             onClick={() => go('teleop')}
           />
-          <HardwareStatusButton
-            label="双 Omega.7 主手"
-            state={omegaState}
-            value={teleopPairValue({ teleopHands } as TelemetryFrame)}
-            detail="Force Dimension SDK / USB 设备状态"
-            icon={<Gamepad2 size={15} />}
-            onClick={() => go('teleop-left')}
-          />
+          {usePico ? (
+            <HardwareStatusButton
+              label="PICO-4 遥操作"
+              state={picoTeleopState}
+              value={
+                picoTeleop?.running
+                  ? `${picoTeleop.gearName || `档位${picoTeleop.gearIndex + 1}`}${picoTeleop.rotationLocked ? ' · 锁旋' : ''}`
+                  : '未连接'
+              }
+              detail={
+                picoTeleop?.running
+                  ? `${picoTeleop.source} · L:${picoTeleop.left?.tracked ? '追踪' : '离线'} R:${picoTeleop.right?.tracked ? '追踪' : '离线'}`
+                  : `${config.teleop.pico?.source ?? 'xrobotoolkit'} · 双手柄 6-DoF 遥操作`
+              }
+              icon={<Gamepad2 size={15} />}
+              onClick={() => go('teleop-pico')}
+            />
+          ) : (
+            <HardwareStatusButton
+              label="双 Omega.7 主手"
+              state={omegaState}
+              value={teleopPairValue({ teleopHands } as TelemetryFrame)}
+              detail="Force Dimension SDK / USB 设备状态"
+              icon={<Gamepad2 size={15} />}
+              onClick={() => go('teleop-left')}
+            />
+          )}
           <HardwareStatusButton
             label="安全链路"
             state={safetyState}
@@ -194,6 +262,7 @@ function ArmHardwarePanel({
   diagnostics: DiagnosticItem[]
 }) {
   const navigate = useNavigate()
+  const config = useTelemetryStore((state) => state.config)
   const forceSource = useTelemetryStore((state) => state.frame.forceStatus?.source ?? state.config.force.source)
   const voltage = useTelemetryStore((state) => isForceVoltage(state.config.force, state.frame.forceStatus))
   const live = useTelemetryStore(forceFeedbackLive)
@@ -202,6 +271,8 @@ function ArmHardwarePanel({
   const dangerIndex = useTelemetryStore(reportedForceDanger)
   const requested = useTelemetryStore((state) => state.controlSafety.emergencyRequested)
   const forceStatus = useTelemetryStore((state) => state.frame.forceStatus)
+  const gripperStatus = useTelemetryStore((state) => state.frame.gripperStatus)
+  const picoTeleop = useTelemetryStore((state) => state.frame.picoTeleop)
   const teleopHands = useTelemetryStore((state) => state.frame.teleopHands)
   const forceLeft = useFrameField((frame) => frame.forceLeft, numberArrayEqual)
   const forceRight = useFrameField((frame) => frame.forceRight, numberArrayEqual)
@@ -219,8 +290,28 @@ function ArmHardwarePanel({
   const axisOffset = sideSpec.stateOffset
   const forceValues = isHardwareLeft ? forceLeft : forceRight
   const forceState = diagnosticState(diagnostics, isHardwareLeft ? 'ati-left' : 'ati-right')
-  const gripperState = diagnosticState(diagnostics, 'gripper')
-  const teleopState = teleopHandState({ teleopHands } as TelemetryFrame, diagnostics, side)
+  const sideGripperStatus = gripperStatus?.sides?.[hardwareSide]
+  const usePgea = isPgeaGripper(config)
+  const gripperState: ConnectionState = usePgea && sideGripperStatus
+    ? sideGripperStatus.thermalState === 'critical' || sideGripperStatus.ok === false
+      ? 'error'
+      : sideGripperStatus.thermalState === 'warning' || sideGripperStatus.thermalState === 'derated' || sideGripperStatus.disableLatched
+        ? 'warn'
+        : sideGripperStatus.ok === true
+          ? 'ok'
+          : 'pending'
+    : diagnosticState(diagnostics, 'gripper')
+  const usePico = isPicoTeleop(config)
+  const picoHand = picoTeleop ? (side === 'left' ? picoTeleop.left : picoTeleop.right) : undefined
+  const teleopState: ConnectionState = usePico
+    ? !picoTeleop?.running
+      ? 'pending'
+      : picoTeleop.estopLatched || picoTeleop.forceLatched
+        ? 'error'
+        : picoHand?.tracked
+          ? 'ok'
+          : 'warn'
+    : teleopHandState({ teleopHands } as TelemetryFrame, diagnostics, side)
   const motionState: ConnectionState = halOk ? 'ok' : 'error'
   const forceReady = live && forceSampleReady(forceStatus, hardwareSide)
   const forceNorm = forceMagnitude(forceValues)
@@ -229,7 +320,11 @@ function ArmHardwarePanel({
     : !forceReady || voltage ? 'pending'
     : levels.includes('error') || (dangerIndex !== null && dangerIndex >= 1) ? 'error'
     : levels.includes('warn') || (dangerIndex !== null && dangerIndex > 0.7) ? 'warn' : dangerIndex === null || levels.includes('pending') ? 'pending' : 'ok'
-  const gripperValue = formatGripperValue(gripperPositions[isHardwareLeft ? 0 : 1])
+  const baseGripperValue = formatGripperValue(gripperPositions[isHardwareLeft ? 0 : 1])
+  const motorTemp = sideGripperStatus?.motorTempC
+  const gripperValue = typeof motorTemp === 'number' && Number.isFinite(motorTemp)
+    ? `${baseGripperValue} · ${motorTemp.toFixed(0)}°C`
+    : baseGripperValue
   const forceModel = forceSensorModelLabel(forceSource)
   const forceUnit = voltage ? 'V' : 'mN'
  /** 描述当前方法的功能边界。 */
@@ -252,8 +347,24 @@ function ArmHardwarePanel({
         <DeviceChip label="运动控制卡" state={motionState} value={cardNo} icon={<Cpu size={14} />} onClick={() => go(side === 'left' ? 'motion-left' : 'motion-right')} />
         <DeviceChip label="物理轴号" state={motionState} value={axisOrder} icon={<MapPinned size={14} />} onClick={() => go(side === 'left' ? 'motion-left' : 'motion-right')} />
         <DeviceChip label={forceModel} state={forceState} value={forceUnit} icon={<Waves size={14} />} onClick={() => go(side === 'left' ? 'force-left' : 'force-right')} />
-        <DeviceChip label="夹爪" state={gripperState} value={gripperValue} icon={<Hand size={14} />} onClick={() => go(side === 'left' ? 'gripper-left' : 'gripper-right')} />
-        <DeviceChip label="主手" state={teleopState} value={teleopHandValue({ teleopHands } as TelemetryFrame, side)} icon={<Gamepad2 size={14} />} onClick={() => go(side === 'left' ? 'teleop-left' : 'teleop-right')} />
+        <DeviceChip label={usePgea ? 'PGEA 夹爪' : '夹爪'} state={gripperState} value={gripperValue} icon={<Hand size={14} />} onClick={() => go(side === 'left' ? 'gripper-left' : 'gripper-right')} />
+        <DeviceChip
+          label={usePico ? 'PICO-4 手柄' : '主手'}
+          state={teleopState}
+          value={
+            usePico
+              ? !picoTeleop?.running
+                ? '未连接'
+                : picoHand?.tracked
+                  ? picoHand.clutch
+                    ? '离合按住'
+                    : '追踪就绪'
+                  : '未追踪'
+              : teleopHandValue({ teleopHands } as TelemetryFrame, side)
+          }
+          icon={<Gamepad2 size={14} />}
+          onClick={() => go(usePico ? 'teleop-pico' : side === 'left' ? 'teleop-left' : 'teleop-right')}
+        />
       </div>
 
       <div className="arm-hardware-layout">

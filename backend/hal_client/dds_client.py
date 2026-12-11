@@ -189,26 +189,31 @@ class DdsHalClient(HalClient):
             deadline = time.monotonic() + timeout_s
             exchange_timing: dict[str, float] = {}
 
-            def exchange() -> HalCommandReply | None:
+            def exchange(
+                _request: HalCommandRequest = request,
+                _deadline: float = deadline,
+                _timing: dict[str, float] = exchange_timing,
+            ) -> HalCommandReply | None:
                 # 无队列；线程尚未开始执行就已取消/超时的请求不能迟到发布。
+                # 通过默认参数值绑定本次尝试的请求与截止时间，避免重试循环覆盖闭包引用。
                 dispatched_at = time.monotonic()
-                if self._closed or dispatched_at >= deadline:
+                if self._closed or dispatched_at >= _deadline:
                     # 未触碰原生 transport；保留既有拒绝语义并暴露线程派发等待时间。
                     raise RuntimeError(
                         f"DDS request expired before publication: command={name} stage=dispatch "
-                        f"request_id={request.request_id} "
-                        f"elapsed_ms={(dispatched_at - (deadline - timeout_s)) * 1000:.1f} "
+                        f"request_id={_request.request_id} "
+                        f"elapsed_ms={(dispatched_at - (_deadline - timeout_s)) * 1000:.1f} "
                         f"deadline_ms={timeout_s * 1000:.1f} closed={self._closed}"
                     )
                 try:
-                    exchange_timing["started"] = time.monotonic()
+                    _timing["started"] = time.monotonic()
                     if name in {"motion.emergency_stop", "control.lease"}:
-                        self.transport.publish_emergency_stop(request)
+                        self.transport.publish_emergency_stop(_request)
                     else:
-                        self.transport.publish_command_request(request)
-                    exchange_timing["published"] = time.monotonic()
-                    result = self.transport.wait_for_command_reply(request.request_id, timeout_s)
-                    exchange_timing["returned"] = time.monotonic()
+                        self.transport.publish_command_request(_request)
+                    _timing["published"] = time.monotonic()
+                    result = self.transport.wait_for_command_reply(_request.request_id, timeout_s)
+                    _timing["returned"] = time.monotonic()
                     return result
                 except Exception as exc:
                     raise DdsTransportCallError(f"DDS native exchange failed: {name}: {exc}") from exc

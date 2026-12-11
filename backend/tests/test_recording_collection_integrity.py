@@ -11,7 +11,7 @@ from backend.core.motion_safety import MotionSafetyGate
 from backend.services.dataset_recorder import DatasetRecorderService, TimedRingBuffer, TimedSample
 
 
-CONFIG = {"hal": {"mode": "real"}, "gripper": {"strokeMm": 26.0}, "storage": {}}
+CONFIG = {"hal": {"mode": "real"}, "gripper": {"driver": "jodell", "strokeMm": 26.0}, "storage": {}}
 SELECTED = {"version": "appstation.participation.v1", "arms": ["right"], "grippers": ["right"]}
 
 

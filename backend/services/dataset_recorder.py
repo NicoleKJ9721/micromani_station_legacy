@@ -39,7 +39,23 @@ from backend.services.dataset_episode_index import match_records, read_native_in
 
 from backend.core.participation import participation, action_mask, hardware_sides, source_sides, scoped_config
 from backend.core.camera_rectification import rectification_metadata
-from backend.core.camera_roles import CAMERA_KEYS, MICROSCOPE_FPS, MICROSCOPE_SIZE, STANDARD_CAMERA_KEYS, active_camera_keys
+from backend.core.camera_roles import (
+    CAMERA_KEYS,
+    MICROSCOPE_FPS,
+    MICROSCOPE_ROI_KEY,
+    MICROSCOPE_ROI_SIZE,
+    MICROSCOPE_SAVE_SIZE,
+    MICROSCOPE_SIZE,
+    STANDARD_CAMERA_KEYS,
+    active_camera_keys,
+    downscale_microscope_full,
+    extract_microscope_roi,
+    microscope_capture_fps,
+    microscope_roi_enabled,
+    microscope_roi_geometry,
+    microscope_save_size,
+    recorded_camera_keys,
+)
 from backend.core.config import SettingsService
 from backend.core.data_contract import (
     RECORDING_FORMAT_VERSION,
@@ -58,7 +74,8 @@ from backend.core.units import lerobot_to_ui_state, motion_pulse_per_unit, pulse
 from backend.hal_client.bounded_lane import ChannelBusyError
 from backend.hal_client.client import HalClient
 from backend.services.hardware_service import HardwareService
-from backend.services.gripper_backend import hal_gripper_sampling_fields, native_teleop_enabled
+from backend.services.gripper_backend import gripper_driver_kind, hal_gripper_sampling_fields, native_teleop_enabled
+from backend.services.pico_teleop import teleop_source_kind
 from backend.services import gripper_raw_samples
 from backend.core.gripper_force import side_calibration
 from backend.core.gripper_protection import icf_target_min_gap_mm
@@ -73,12 +90,14 @@ CAMERA_FEATURE_KEYS: dict[str, str] = {
     "wrist_left": "observation.images.wrist_left",
     "wrist_right": "observation.images.wrist_right",
     "microscope": "observation.images.microscope",
+    MICROSCOPE_ROI_KEY: "observation.images.microscope_roi",
 }
 CAMERA_CAPTURE_SIZES: dict[str, tuple[int, int]] = {
     "global": (640, 480),
     "wrist_left": (640, 480),
     "wrist_right": (640, 480),
     "microscope": MICROSCOPE_SIZE,
+    MICROSCOPE_ROI_KEY: MICROSCOPE_ROI_SIZE,
 }
 STATE_FEATURE_NAMES: tuple[str, ...] = (
     "left_x_um",
@@ -605,10 +624,23 @@ class FrameAssembler:
             source = CAMERA_SOURCE_KEYS[camera]
             feature_key = CAMERA_FEATURE_KEYS[camera]
             camera_sample = recorder._aligned_sample(source, target_monotonic_s)
-            if camera == "microscope" and recorder._real_hardware_mode(config) and (
-                not camera_sample.ok or camera_sample.stale or camera_sample.value is None
-            ):
-                raise RuntimeError(f"显微相机缺少同步 4K 帧：{camera_sample.message}")
+            if camera == "microscope":
+                if recorder._real_hardware_mode(config) and (
+                    not camera_sample.ok or camera_sample.stale or camera_sample.value is None
+                ):
+                    raise RuntimeError(f"显微相机缺少同步 4K 帧：{camera_sample.message}")
+                raw_4k = camera_sample.value
+                if raw_4k is not None:
+                    # 同一同步 4K 帧衍生两路录制流：1280×720 整幅缩小图 + 1024×1024 1:1 局部缩放 ROI。
+                    image_payload[feature_key] = downscale_microscope_full(raw_4k, config)
+                    if microscope_roi_enabled(config):
+                        image_payload[CAMERA_FEATURE_KEYS[MICROSCOPE_ROI_KEY]] = extract_microscope_roi(raw_4k, config)
+                else:
+                    image_payload[feature_key] = recorder._camera_placeholder_value(feature_key)
+                    if microscope_roi_enabled(config):
+                        roi_feature = CAMERA_FEATURE_KEYS[MICROSCOPE_ROI_KEY]
+                        image_payload[roi_feature] = recorder._camera_placeholder_value(roi_feature)
+                continue
             image_payload[feature_key] = (
                 camera_sample.value
                 if camera_sample.value is not None
@@ -760,6 +792,8 @@ class DatasetRecorderService:
         logs: LogService,
         teleop: TeleopMappingService,
         safety: MotionSafetyGate | None = None,
+        gripper_router: Any | None = None,
+        pico_teleop: Any | None = None,
     ) -> None:
         """初始化录制服务依赖、会话状态、队列、采样缓存和质量统计字段。"""
         self.settings = settings
@@ -768,6 +802,8 @@ class DatasetRecorderService:
         self.telemetry = telemetry
         self.logs = logs
         self.teleop = teleop
+        self.gripper_router = gripper_router
+        self.pico_teleop = pico_teleop
         self.safety = safety if safety is not None else MotionSafetyGate()
         self._lock = asyncio.Lock()
         self._loop_task: asyncio.Task[None] | None = None
@@ -1028,9 +1064,9 @@ class DatasetRecorderService:
                 await self._refresh_gripper_cache(config)
             self.safety.check(safety_token)
             if self._real_hardware_mode(config):
-                await self.teleop.start("recording", pre_home=False, prepare_only=True)
+                await self._active_teleop(config).start("recording", pre_home=False, prepare_only=True)
             else:
-                await self.teleop.start("recording", pre_home=False)
+                await self._active_teleop(config).start("recording", pre_home=False)
             await self._arm_episode_after_feedback(config, safety_token)
             async with self._lock:
                 self._loop_task = asyncio.create_task(self._record_loop(), name="dataset-recorder")
@@ -1038,7 +1074,7 @@ class DatasetRecorderService:
             await self._wait_for_episode_warmup()
             self.safety.check(safety_token)
             if self._real_hardware_mode(config):
-                await self.teleop.release_recording()
+                await self._active_teleop(config).release_recording()
             self.safety.check(safety_token)
             self.telemetry.recording = True
         except (asyncio.CancelledError, Exception):
@@ -1066,7 +1102,7 @@ class DatasetRecorderService:
 
         async def settle() -> None:
             try:
-                await asyncio.wait_for(self.teleop.stop("recording"), 1.0)
+                await asyncio.wait_for(self._active_teleop().stop("recording"), 1.0)
             except Exception as exc:
                 self.logs.error("[LEROBOT]", f"interrupted teleop stop unconfirmed: {exc}")
             try:
@@ -1085,12 +1121,12 @@ class DatasetRecorderService:
         async with self._lock:
             if not self._session_active:
                 raise RuntimeError("record session is not active")
-            self._final_action_status = deepcopy(self.teleop.status())
+            self._final_action_status = deepcopy(self._active_teleop().status())
             self._accepting_frame_jobs = False
             # 立即停止动作，但保留只读采样和在途反馈，直到尾帧排空。
             self.telemetry.recording = False
         try:
-            await self.teleop.stop("recording")
+            await self._active_teleop().stop("recording")
             await self._drain_recording_queues()
             self._gripper_sampler_paused = True
             if self._native_writer_active():
@@ -1115,7 +1151,7 @@ class DatasetRecorderService:
                 with contextlib.suppress(Exception):
                     await self._clear_native_episode_buffer()
             with contextlib.suppress(Exception):
-                await self.teleop.stop("recording")
+                await self._active_teleop().stop("recording")
             raise
         self.logs.info("[LEROBOT]", f"record episode saved: {episode['id']}")
         return {"episode": episode, "status": await asyncio.to_thread(self.status)}
@@ -1151,7 +1187,7 @@ class DatasetRecorderService:
             self._recording = False
             self._accepting_frame_jobs = False
             self.telemetry.recording = False
-        await self.teleop.stop("recording")
+        await self._active_teleop().stop("recording")
         # 异常或安全中断会先关闭 recording，但原生缓冲仍需要丢弃。
         if not discard_saved:
             await self._drain_recording_queues()
@@ -1217,14 +1253,14 @@ class DatasetRecorderService:
         try:
             self.safety.check(safety_token)
             if self._real_hardware_mode(config):
-                await self.teleop.start("recording", pre_home=False, prepare_only=True)
+                await self._active_teleop(config).start("recording", pre_home=False, prepare_only=True)
             else:
-                await self.teleop.start("recording", pre_home=False)
+                await self._active_teleop(config).start("recording", pre_home=False)
             await self._arm_episode_after_feedback(config, safety_token)
             await self._wait_for_episode_warmup()
             self.safety.check(safety_token)
             if self._real_hardware_mode(config):
-                await self.teleop.release_recording()
+                await self._active_teleop(config).release_recording()
             self.safety.check(safety_token)
             self.telemetry.recording = True
         except (asyncio.CancelledError, Exception):
@@ -1240,7 +1276,7 @@ class DatasetRecorderService:
                 self.telemetry.recording = False
                 self.telemetry.frame_count = 0
             with contextlib.suppress(Exception):
-                await self.teleop.stop("recording")
+                await self._active_teleop(config).stop("recording")
             raise
         self.logs.info("[LEROBOT]", f"reset skipped; recording episode={self._episode_index:06d}")
         return await asyncio.to_thread(self.status)
@@ -1293,7 +1329,7 @@ class DatasetRecorderService:
             self._reset_returned_sides = set()
             self.telemetry.recording = False
             self.telemetry.frame_count = 0
-        await self.teleop.stop("recording")
+        await self._active_teleop().stop("recording")
         task = self._loop_task
         if task is not None and not task.done():
             task.cancel()
@@ -1391,7 +1427,7 @@ class DatasetRecorderService:
             "datasetRoot": str(self._dataset_root(self.settings.get_config())),
             "format": "lerobot-v3-native" if self._native_writer_active() else "lerobot-v3-native-required",
             "nativeError": self._native_error,
-            "teleop": self.teleop.status(),
+            "teleop": self._active_teleop().status(),
             "resetPending": reset_pending,
             "resetRequiredSides": self._ordered_reset_sides(reset_required_sides),
             "resetReturnedSides": self._ordered_reset_sides(reset_returned_sides),
@@ -2264,9 +2300,10 @@ class DatasetRecorderService:
         if not selected["grippers"]:
             return ""
         # 当前任务默认从全开开始；数据集冻结配置可显式指定其它起始开口。
+        default_stroke = 10.0 if gripper_driver_kind(config) == "pgea" else 26.0
         expected = self._coerce_float(config.get("storage", {}).get(
-            "recordStartGripperMm", config.get("gripper", {}).get("strokeMm", 26.0)))
-        stroke = self._coerce_float(config.get("gripper", {}).get("strokeMm", 26.0))
+            "recordStartGripperMm", config.get("gripper", {}).get("strokeMm", default_stroke)))
+        stroke = self._coerce_float(config.get("gripper", {}).get("strokeMm", default_stroke))
         if expected is None or stroke is None or not 0 <= expected <= stroke:
             raise RuntimeError("录制起始开口配置无效")
         buffer = self._sample_buffers.get("gripper")
@@ -2294,7 +2331,7 @@ class DatasetRecorderService:
     def _gripper_idle_start_blocker(self, config: dict[str, Any], expected_gap_mm: float, stroke_mm: float) -> str:
         """用真实空载读数放行：连续、有效、无故障、无接触，实际开口在起点；有标定时电流不超阈值。
         DLL 传输读不到电流，不做该检查，并在 episode 元数据里记为跳过。"""
-        if hal_gripper_sampling_fields(config)["gripperWorkerTransport"] != "modbus":
+        if hal_gripper_sampling_fields(config)["gripperWorkerTransport"] not in ("modbus", "pgea_serial"):
             self._gripper_idle_check = "skipped_dll_transport"
             return ""
         sides = tuple(hardware_sides(self._participation, "grippers"))
@@ -2334,9 +2371,18 @@ class DatasetRecorderService:
         """
         try:
             payload = collector.fetch_payload()
-            command = self.hal.command("gripper.samples", payload)
-            result = await (asyncio.wait_for(command, timeout_s) if timeout_s is not None else command)
-            response = result.get("response") if isinstance(result, dict) else None
+            config = self._recording_config()
+            if self._using_pgea_gripper(config):
+                pgea_service = self.gripper_router.pgea_service
+                response = pgea_service.samples_since(
+                    payload["instanceId"],
+                    payload["afterSeqLeft"],
+                    payload["afterSeqRight"],
+                )
+            else:
+                command = self.hal.command("gripper.samples", payload)
+                result = await (asyncio.wait_for(command, timeout_s) if timeout_s is not None else command)
+                response = result.get("response") if isinstance(result, dict) else None
             reason = gripper_raw_samples.history_reply_error(response, request=payload)
             if reason:
                 raise RuntimeError(f"gripper.samples reply rejected: {reason}")
@@ -2359,9 +2405,22 @@ class DatasetRecorderService:
             lock = self._gripper_fetch_mutex = Lock()
         return lock
 
+    def _using_pgea_gripper(self, config: dict[str, Any]) -> bool:
+        router = getattr(self, "gripper_router", None)
+        return bool(
+            router is not None
+            and hasattr(router, "is_pgea")
+            and router.is_pgea(config)
+            and getattr(router, "pgea_service", None) is not None
+        )
+
     def _gripper_samples_enabled(self, config: dict[str, Any]) -> bool:
         selected = getattr(self, "_participation", None)
-        return bool(selected and selected["grippers"] and self._using_real_hal_native_teleop(config))
+        if not (selected and selected["grippers"]):
+            return False
+        if self._using_pgea_gripper(config):
+            return True
+        return bool(self._using_real_hal_native_teleop(config))
 
     def _gripper_samples_loop(self, stop: Event, generation: int) -> None:
         """独立线程每 GRIPPER_SAMPLES_POLL_S 拉一次读数；与位置采样线程互不等待。"""
@@ -2543,7 +2602,8 @@ class DatasetRecorderService:
         sides = tuple(hardware_sides(selected, "grippers")) if selected else ()
         config = self._recording_config()
         gripper = config.get("gripper", {}) if isinstance(config.get("gripper"), dict) else {}
-        stroke = float(gripper.get("strokeMm", 26.0))
+        default_stroke = 10.0 if gripper_driver_kind(config) == "pgea" else 26.0
+        stroke = float(gripper.get("strokeMm", default_stroke))
         dataset_side = {side: operator_side_for_hardware_side(side) for side in ("left", "right")}
         thresholds = self._gripper_idle_thresholds(config, sides)
         meta: dict[str, Any] = {
@@ -2960,11 +3020,28 @@ class DatasetRecorderService:
         if source == "hal":
             return run(self._timed_source("hal", self.hal.motion_state(), target_s, record_quality=False))
         if source == "omega":
+            if self._using_pico_teleop(config):
+                return TimedSample("omega", time.monotonic(), self.pico_teleop.status())
             return run(self._timed_source("omega", self.hal.omega_state(), target_s, record_quality=False))
         if source == "force":
             return self._sample_force_source_sync(config, target_s, runner=runner)
         if source == "gripper":
             selected = getattr(self, "_participation", None)
+            if selected and selected["grippers"] and self._using_pgea_gripper(config):
+                target_buffer = getattr(self, "_gripper_target_buffer", None)
+                status = self.gripper_router.pgea_service.status(config)
+                native_status = status.get("nativeStatus") if isinstance(status, dict) else None
+                if not isinstance(native_status, dict):
+                    raise RuntimeError("参与采集的 PGEA 夹爪状态缺失")
+                targets = self._native_gripper_target_values(native_status)
+                stamp = self._source_sample_monotonic(native_status, time.monotonic())
+                target_ok = targets is not None and math.isfinite(stamp) and stamp > 0
+                if target_buffer is not None and target_ok:
+                    target_buffer.append(TimedSample("gripper_target", stamp, targets))
+                if target_ok and targets is not None:
+                    self._gripper_raw_collector().ingest_targets(stamp, list(targets))
+                return self._gripper_source_sync(
+                    config, target_s, record_quality=False, native_status=native_status)
             if selected and selected["grippers"] and self._using_real_hal_native_teleop(config):
                 # 采集直接读取 native DDS 状态，避免依赖界面状态循环的二次缓存。
                 target_buffer = getattr(self, "_gripper_target_buffer", None)
@@ -3049,7 +3126,8 @@ class DatasetRecorderService:
         feature_key = CAMERA_FEATURE_KEYS[camera]
         started = time.monotonic()
         if not self._real_hardware_mode(config):
-            value = self._camera_placeholder_value(feature_key)
+            # 显微通道在测试/模拟模式下交由 FrameAssembler 按各自保存尺寸直接生成占位帧，避免对 1280×720 占位图二次 1024×1024 裁剪。
+            value = None if camera == "microscope" else self._camera_placeholder_value(feature_key)
             finished = time.monotonic()
             return SourceSample(
                 source,
@@ -3287,7 +3365,7 @@ class DatasetRecorderService:
                     async with self._lock:
                         self._stop_recording_for_backpressure_locked(str(exc))
                         self._safety_interrupted = True
-                    await self.teleop.stop("recording")
+                    await self._active_teleop().stop("recording")
                 self.logs.error("[LEROBOT]", f"frame assembler recovered: {exc}")
                 await asyncio.sleep(0.05)
             finally:
@@ -3674,7 +3752,7 @@ class DatasetRecorderService:
         if source == "gripper":
             return min(max(self._positive_ratio(config.get("gripper", {}).get("sampleHz"), 30.0), 1.0), 60.0)
         if source == "camera_microscope":
-            return MICROSCOPE_FPS
+            return float(microscope_capture_fps(config))
         if source in CAMERA_KEY_BY_SOURCE:
             return min(max(self._positive_ratio(config.get("cameras", {}).get("fps"), self._record_fps_hz), 1.0), 60.0)
         return min(max(float(self._record_fps_from_config(config)), 1.0), 60.0)
@@ -3829,11 +3907,12 @@ class DatasetRecorderService:
         }
         images = frame.get("images", {})
         if isinstance(images, dict):
-            for camera in active_camera_keys(self._recording_config()):
+            recording_cfg = self._recording_config()
+            for camera in recorded_camera_keys(recording_cfg):
                 feature_key = CAMERA_FEATURE_KEYS[camera]
                 image = images.get(feature_key)
                 if image is None:
-                    if camera == "microscope":
+                    if camera in ("microscope", MICROSCOPE_ROI_KEY):
                         raise ValueError("显微通道缺少待写入的图像")
                     image = self._synthetic_camera_frame(feature_key)
                 native_frame[feature_key] = image
@@ -3945,7 +4024,12 @@ class DatasetRecorderService:
             "version": "appstation.record_training_quality.v1",
             "activeDatasetSides": active_sides,
             "startGripperExpectedMm": config.get("storage", {}).get(
-                "recordStartGripperMm", config.get("gripper", {}).get("strokeMm", 26.0)),
+                "recordStartGripperMm",
+                config.get("gripper", {}).get(
+                    "strokeMm",
+                    10.0 if gripper_driver_kind(config) == "pgea" else 26.0,
+                ),
+            ),
             "gripperActionAlignment": "native_status_previous_v1",
             "sides": sides,
         }
@@ -4086,6 +4170,7 @@ class DatasetRecorderService:
             "lateFrames": self._episode_late_frames,
             "cameraDrops": dict(self._camera_drops),
             "cameraMinFps": dict(getattr(self, "_camera_min_fps", {})),
+            "microscopeCaptureFps": microscope_capture_fps(self._recording_config()),
             "cameraWorkerFallbacks": sorted(getattr(self, "_camera_worker_fallbacks", set())),
             "dropCounts": dict(self._drop_counts),
             "staleCounts": dict(self._stale_counts),
@@ -4328,7 +4413,12 @@ class DatasetRecorderService:
                 "gripperActionAlignment": "native_status_previous_v1",
                 "startConditions": {
                     "gripperMm": config.get("storage", {}).get(
-                        "recordStartGripperMm", config.get("gripper", {}).get("strokeMm", 26.0)),
+                        "recordStartGripperMm",
+                        config.get("gripper", {}).get(
+                            "strokeMm",
+                            10.0 if gripper_driver_kind(config) == "pgea" else 26.0,
+                        ),
+                    ),
                     "gripperToleranceMm": RECORD_START_GRIPPER_TOLERANCE_MM,
                     "stableMs": RECORD_START_STABLE_S * 1000.0,
                 },
@@ -4385,11 +4475,15 @@ class DatasetRecorderService:
         gripper = config.get("gripper", {}) if isinstance(config.get("gripper"), dict) else {}
         teleop = config.get("teleop", {}) if isinstance(config.get("teleop"), dict) else {}
         gripper_teleop = teleop.get("gripperTeleop", {}) if isinstance(teleop.get("gripperTeleop"), dict) else {}
+        is_pgea = gripper_driver_kind(config) == "pgea"
         return {
-            "model": "jodell_epg",
-            "strokeMm": gripper.get("strokeMm"),
+            "model": str(gripper.get("model") or ("PGEA-2-10-O-S" if is_pgea else "jodell_epg")),
+            "driver": "pgea" if is_pgea else "jodell",
+            "strokeMm": gripper.get("strokeMm", 10.0 if is_pgea else 26.0),
             "baudrate": gripper.get("baudrate"),
             "minGapMm": gripper.get("icfTargetMinGapMm"),
+            "forcePct": gripper.get("forcePct", 20),
+            "speedPct": gripper.get("speedPct", 50),
             # 硬件侧：left/right 为硬件左右，不随数据集操作者侧顺序交换。
             "hardwareSides": {
                 side: {
@@ -4399,12 +4493,11 @@ class DatasetRecorderService:
                 }
                 for side in ("left", "right")
             },
-            # rFC 原始值 1–255；commandForceLimitN 未标定前只作显示，不参与下发。
+            # 旧版 Jodell rFC 保留字段兼容；PGEA 使用 forcePct/speedPct。
             "gripTorqueRaw": gripper_teleop.get("gripTorque"),
             "releaseTorqueRaw": gripper_teleop.get("releaseTorque"),
             "commandForceLimitN": gripper.get("commandForceLimitN"),
             "forceCalibration": deepcopy(gripper.get("forceCalibration")),
-            # gripper.sampleHz 换算为 HAL 每次读完后的等待间隔；实测频率见每个 episode 的 gripper_raw 统计。
             **hal_gripper_sampling_fields(config),
             "configSampleHz": gripper.get("sampleHz"),
         }
@@ -4597,9 +4690,17 @@ class DatasetRecorderService:
             if item.is_dir() and any(item.glob("*_streaming.mp4")):
                 shutil.rmtree(item, ignore_errors=True)
 
+    def _recorded_camera_size(self, config: dict[str, Any], camera: str) -> tuple[int, int]:
+        if camera == "microscope":
+            return microscope_save_size(config)
+        if camera == MICROSCOPE_ROI_KEY:
+            _x0, _y0, rw, rh, _cx, _cy = microscope_roi_geometry(config)
+            return (rw, rh)
+        return CAMERA_CAPTURE_SIZES.get(camera, CAMERA_CAPTURE_SIZES["global"])
+
     def _native_features(self, config: dict[str, Any]) -> dict[str, Any]:
         # 这些 feature 名称需要和 LeRobot 数据集字段保持稳定，前后端按它们读取图像。
-        """构建 LeRobot native 数据集的状态、动作、力和相机 feature 定义。"""
+        """构建 LeRobot native 数据集的状态、动作、力和相机 feature 定义（4 物理相机 / 5 录制流）。"""
         image_dtype = "video" if self._native_use_videos else "image"
         features: dict[str, Any] = {
             "observation.state": {"dtype": "float32", "shape": (14,), "names": list(STATE_FEATURE_NAMES)},
@@ -4613,9 +4714,9 @@ class DatasetRecorderService:
             "observation.gripper_current_valid": {
                 "dtype": "float32", "shape": (2,), "names": list(GRIPPER_CURRENT_VALID_FEATURE_NAMES)},
         }
-        for key in active_camera_keys(config):
+        for key in recorded_camera_keys(config):
             feature_key = CAMERA_FEATURE_KEYS[key]
-            width, height = CAMERA_CAPTURE_SIZES[key]
+            width, height = self._recorded_camera_size(config, key)
             features[feature_key] = {
                 "dtype": image_dtype,
                 "shape": (height, width, 3),
@@ -4789,7 +4890,7 @@ class DatasetRecorderService:
                     saved["participation"] = selections[0]
         try:
             expected_features = self._native_features(config)
-            for camera in active_camera_keys(config):
+            for camera in recorded_camera_keys(config):
                 expected_features[CAMERA_FEATURE_KEYS[camera]]["dtype"] = "video" if self._native_use_videos_requested() else "image"
             reason = resume_metadata_error(
                 info, saved,
@@ -4800,6 +4901,7 @@ class DatasetRecorderService:
                 resolutions=self._camera_resolution_summary_from_config(config),
                 features=expected_features,
                 motion=self._motion_calibration_snapshot(config),
+                gripper=self._gripper_metadata(config),
             )
         except (TypeError, ValueError, KeyError, OverflowError):
             reason = "采集配置或原始元数据包含无效数值或结构"
@@ -4893,7 +4995,8 @@ class DatasetRecorderService:
             return None
         _LeRobotDataset, np = imports
         camera = next((key for key, value in CAMERA_FEATURE_KEYS.items() if value == feature_key), "global")
-        width, height = CAMERA_CAPTURE_SIZES.get(camera, CAMERA_CAPTURE_SIZES["global"])
+        cfg = self._recording_config() if hasattr(self, "_recording_config_snapshot") else {}
+        width, height = self._recorded_camera_size(cfg, camera) if camera in ("microscope", MICROSCOPE_ROI_KEY) else CAMERA_CAPTURE_SIZES.get(camera, CAMERA_CAPTURE_SIZES["global"])
         frame = np.zeros((height, width, 3), dtype=np.uint8)
         camera_index = (
             list(CAMERA_FEATURE_KEYS.values()).index(feature_key)
@@ -4912,7 +5015,10 @@ class DatasetRecorderService:
     def _last_camera_value(self, feature_key: str) -> Any:
         """返回最近成功采集的相机帧，缺失时生成占位图像。"""
         cached = self._last_native_camera_frames.get(feature_key)
-        if cached is not None or feature_key == CAMERA_FEATURE_KEYS["microscope"]:
+        if cached is not None or feature_key in (
+            CAMERA_FEATURE_KEYS["microscope"],
+            CAMERA_FEATURE_KEYS[MICROSCOPE_ROI_KEY],
+        ):
             return cached
         return self._synthetic_camera_frame(feature_key)
 
@@ -4925,9 +5031,7 @@ class DatasetRecorderService:
         return np.asarray(values, dtype=np.float32)
 
     def _record_fps_from_config(self, config: dict[str, Any]) -> int:
-        """从配置中读取录制 FPS，并限制在 1 到 60。"""
-        if "microscope" in active_camera_keys(config):
-            return MICROSCOPE_FPS
+        """从配置中读取统一录制 FPS（默认 30 Hz，限制 1–60 Hz；显微启用时不再强制锁定 60 Hz）。"""
         try:
             raw = float(config.get("storage", {}).get("recordFps") or config.get("cameras", {}).get("fps", 30))
         except (TypeError, ValueError):
@@ -5047,22 +5151,49 @@ class DatasetRecorderService:
             return existing
         stored_cameras = hardware.get("cameras")
         cameras = dict(stored_cameras) if isinstance(stored_cameras, dict) else {}
-        if CAMERA_FEATURE_KEYS["microscope"] in (info.get("features") or {}):
+        features_map = info.get("features") or {}
+        if CAMERA_FEATURE_KEYS["microscope"] in features_map:
             cameras["microscopeEnabled"] = True
-        return self._camera_resolution_summary_from_config({"cameras": cameras})
+            cameras["microscopeRoiEnabled"] = CAMERA_FEATURE_KEYS[MICROSCOPE_ROI_KEY] in features_map
+        summary = self._camera_resolution_summary_from_config({"cameras": cameras})
+        if isinstance(features_map, dict):
+            for key, feature_key in CAMERA_FEATURE_KEYS.items():
+                if key not in summary or feature_key not in features_map:
+                    continue
+                shape = (features_map.get(feature_key) or {}).get("shape")
+                if isinstance(shape, (list, tuple)) and len(shape) >= 2:
+                    try:
+                        height, width = int(shape[0]), int(shape[1])
+                        if width > 0 and height > 0:
+                            summary[key]["saved"] = f"{width}x{height}"
+                    except (TypeError, ValueError):
+                        pass
+        return summary
 
-    def _camera_resolution_summary_from_config(self, config: dict[str, Any]) -> dict[str, dict[str, str]]:
-        """根据当前配置生成各相机物理、采集、预览和保存分辨率摘要。"""
+    def _camera_resolution_summary_from_config(self, config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """根据当前配置生成各相机与显微 ROI 的物理、采集、预览和保存分辨率摘要。"""
         cameras = config.get("cameras", {}) if isinstance(config.get("cameras"), dict) else {}
         preview = str(cameras.get("previewResolution", "native"))
-        result: dict[str, dict[str, str]] = {}
-        for key in active_camera_keys(config):
-            width, height = CAMERA_CAPTURE_SIZES[key]
+        result: dict[str, dict[str, Any]] = {}
+        for key in recorded_camera_keys(config):
+            width, height = self._recorded_camera_size(config, key)
+            if key == MICROSCOPE_ROI_KEY:
+                x0, y0, rw, rh, cx, cy = microscope_roi_geometry(config)
+                result[key] = {
+                    "physical": "3840x2160",
+                    "capture": "3840x2160",
+                    "preview": f"{rw}x{rh}",
+                    "saved": f"{rw}x{rh}",
+                    "roiCenterPx": [cx, cy],
+                    "roiSizePx": [rw, rh],
+                    "roiOriginPx": [x0, y0],
+                }
+                continue
             configured = self._configured_camera_resolution(cameras, key)
             result[key] = {
                 "physical": str(cameras.get(f"{key}PhysicalResolution", "native")),
                 "capture": configured,
-                "preview": configured if key == "microscope" else preview,
+                "preview": f"{width}x{height}" if key == "microscope" else preview,
                 "saved": f"{width}x{height}",
             }
         return result
@@ -5503,12 +5634,18 @@ class DatasetRecorderService:
                 add("rerecord", "camera_worker_fallback", f"{camera} 相机进入 fallback")
         camera_min_fps = episode.get("cameraMinFps", {})
         if isinstance(camera_min_fps, dict):
+            cfg = (
+                self._recording_config()
+                if hasattr(self, "_recording_config_snapshot")
+                else (self.settings.get_config() if hasattr(self, "settings") else {})
+            )
+            micro_target = float(episode.get("microscopeCaptureFps") or microscope_capture_fps(cfg))
             for camera, raw_fps in camera_min_fps.items():
                 try:
                     fps = float(raw_fps)
                 except (TypeError, ValueError):
                     continue
-                scale = MICROSCOPE_FPS / 30 if camera == "microscope" else 1
+                scale = (micro_target / 30.0) if camera == "microscope" else 1.0
                 if fps < 20.0 * scale:
                     add("rerecord", "camera_low_fps", f"{camera} 最低帧率仅 {fps:.1f} Hz")
                 elif fps < 25.0 * scale:
@@ -5602,8 +5739,14 @@ class DatasetRecorderService:
         for key, count in self._camera_drops.items():
             if count:
                 warnings.append(f"{key} camera drops: {count}")
+        cfg = (
+            self._recording_config()
+            if hasattr(self, "_recording_config_snapshot")
+            else (self.settings.get_config() if hasattr(self, "settings") else {})
+        )
+        micro_scale = microscope_capture_fps(cfg) / 30.0
         for key, fps in getattr(self, "_camera_min_fps", {}).items():
-            if fps < (25.0 * MICROSCOPE_FPS / 30 if key == "microscope" else 25.0):
+            if fps < (25.0 * micro_scale if key == "microscope" else 25.0):
                 warnings.append(f"{key} camera low fps: {round(float(fps), 1)}Hz")
         for key in sorted(getattr(self, "_camera_worker_fallbacks", set())):
             warnings.append(f"{key} camera worker fallback")
@@ -5674,6 +5817,15 @@ class DatasetRecorderService:
             jitter[source] = round(sum(deltas) / len(deltas), 3) if deltas else 0.0
         return {"maxSkewMs": max_skew, "avgSkewMs": avg_skew, "jitterMs": jitter}
 
+    def _using_pico_teleop(self, config: dict[str, Any] | None = None) -> bool:
+        cfg = config if isinstance(config, dict) else self._recording_config()
+        return getattr(self, "pico_teleop", None) is not None and teleop_source_kind(cfg) == "pico"
+
+    def _active_teleop(self, config: dict[str, Any] | None = None) -> Any:
+        if self._using_pico_teleop(config):
+            return self.pico_teleop
+        return self.teleop
+
     def _latest_action_vector(
         self,
         observation_state: list[float] | None = None,
@@ -5681,9 +5833,17 @@ class DatasetRecorderService:
         target_monotonic_s: float | None = None,
     ) -> list[float]:
         # action 记录绝对目标：观测加主手增量，参与夹爪按帧时刻查询目标历史。
-        """根据 observation、teleop 增量和夹爪目标生成 14 维 action。"""
+        """根据 observation、teleop 增量或 PICO-4 绝对目标与夹爪目标生成 14 维 action。"""
         base = (list(observation_state) + [0.0] * 14)[:14] if observation_state is not None else [0.0] * 14
         config = config or {}
+        if self._using_pico_teleop(config) and target_monotonic_s is not None:
+            pico_action = self.pico_teleop.latest_action_at(target_monotonic_s)
+            if pico_action is not None:
+                action = list(pico_action)
+                native_gripper_targets = self._latest_native_gripper_targets(config, target_monotonic_s)
+                if native_gripper_targets is not None:
+                    action[6], action[13] = hardware_to_dataset_grippers(list(native_gripper_targets))
+                return action
         vector = hardware_to_dataset_state(self._latest_action_delta_vector(target_monotonic_s))
         action = [base[index] + vector[index] for index in range(14)]
         native_gripper_targets = self._latest_native_gripper_targets(config, target_monotonic_s)

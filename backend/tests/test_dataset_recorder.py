@@ -215,10 +215,13 @@ def test_dataset_recorder_appstation_info_marks_record_force_and_gripper(
     assert recording["forceFields"] == ("measured" if record_force else "zero_filled_record_force_disabled")
     assert recording["forceSampleHz"] == (200.0 if record_force else 0.0)
     gripper = payload["hardware"]["gripper"]
-    assert gripper["hardwareSides"]["left"] == {"port": "COM8", "slaveId": 10, "enabled": False}
-    assert gripper["hardwareSides"]["right"] == {"port": "COM9", "slaveId": 9, "enabled": False}
+    assert gripper["driver"] == "pgea"
+    assert gripper["model"] == "PGEA-2-10-O-S"
+    assert gripper["strokeMm"] == 10.0
+    assert gripper["hardwareSides"]["left"] == {"port": "COM8", "slaveId": 1, "enabled": False}
+    assert gripper["hardwareSides"]["right"] == {"port": "COM9", "slaveId": 1, "enabled": False}
     assert gripper["gripTorqueRaw"] == 1
-    assert gripper["gripperWorkerTransport"] == "dll"
+    assert gripper["gripperWorkerTransport"] == "pgea_serial"
     assert gripper["gripperSampleIntervalMs"] == pytest.approx(33.333)
 
 
@@ -1262,12 +1265,12 @@ def test_dataset_recorder_skip_reset_starts_after_discarded_episode_waiting() ->
 def test_dataset_recorder_skip_reset_transition_uses_single_lock() -> None:
     source = (Path(__file__).resolve().parents[1] / "services" / "dataset_recorder.py").read_text(encoding="utf-8")
     body = source.split("async def skip_reset", 1)[1].split("async def finish_session", 1)[0]
-    before_teleop_start = body.split('await self.teleop.start("recording", pre_home=False)', 1)[0]
+    before_teleop_start = body.split('.start("recording", pre_home=False)', 1)[0]
 
     assert before_teleop_start.count("async with self._lock:") == 1
     assert body.index("if not self._reset_ready_locked():") < body.index("self._begin_episode_locked(")
     assert body.index("self._begin_episode_locked(") < body.index(
-        'await self.teleop.start("recording", pre_home=False)'
+        '.start("recording", pre_home=False)'
     )
 
 

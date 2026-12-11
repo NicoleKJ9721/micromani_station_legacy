@@ -557,7 +557,12 @@ interface TelemetryStore {
   setManualAxisStep: (unit: 'um' | '°', value: number) => void
   setManualSpeedMode: (mode: ManualSpeedMode) => void
   issueManualAxisMove: (side: ManualControlState['selectedSide'], axis: ManualControlAxis, direction: -1 | 1) => void
-  issueManualGripperMove: (side: ManualControlState['selectedSide'], command: ManualGripperCommand, targetMm?: number) => void
+  issueManualGripperMove: (
+    side: ManualControlState['selectedSide'],
+    command: ManualGripperCommand,
+    targetMm?: number,
+    options?: { forcePct?: number; speedPct?: number; fullCalibration?: boolean },
+  ) => void
   startManualRecording: () => void
   stopManualRecording: () => void
   saveManualMemory: (name?: string) => void
@@ -1228,8 +1233,79 @@ function rebaseConfigValue(before: unknown, edited: unknown, active: unknown): u
   return result
 }
 
-/** 应用当前现场硬件的前端配置迁移。 */
+/** 应用当前现场硬件的前端配置迁移与新增字段默认补齐。 */
 export function normalizeConfig(config: AppConfig): AppConfig {
+  const needsCameraDefaults =
+    config.cameras.microscopeCaptureFps === undefined
+    || config.cameras.microscopeRoiEnabled === undefined
+    || config.cameras.microscopeRoiSize === undefined
+    || config.cameras.microscopeRoiCenter === undefined
+    || !config.cameras.tuning?.microscope
+  const rawPico = config.teleop.pico
+  const defaultPico = defaultConfig.teleop.pico!
+  const needsTeleopDefaults =
+    config.teleop.source === undefined
+    || !rawPico
+    || !rawPico.clutch
+    || !rawPico.gripper
+    || !rawPico.deadzone
+    || !rawPico.filter
+    || rawPico.activePreset === undefined
+    || rawPico.watchdogMs === undefined
+  const needsGripperDefaults =
+    config.gripper.driver === undefined
+    || config.gripper.model === undefined
+    || config.gripper.derateC === undefined
+  const needsStorageDefaults = config.storage.recordStartGripperMm === undefined
+  if (needsCameraDefaults || needsTeleopDefaults || needsGripperDefaults || needsStorageDefaults) {
+    config = {
+      ...config,
+      cameras: {
+        ...defaultConfig.cameras,
+        ...config.cameras,
+        tuning: {
+          ...defaultConfig.cameras.tuning,
+          ...config.cameras.tuning,
+        },
+      },
+      gripper: {
+        ...defaultConfig.gripper,
+        ...config.gripper,
+      },
+      storage: {
+        ...defaultConfig.storage,
+        ...config.storage,
+      },
+      teleop: {
+        ...defaultConfig.teleop,
+        ...config.teleop,
+        pico: {
+          ...defaultPico,
+          ...(rawPico ?? {}),
+          clutch: {
+            ...defaultPico.clutch,
+            ...(rawPico?.clutch ?? {}),
+          },
+          joystick: {
+            ...defaultPico.joystick!,
+            ...(rawPico?.joystick ?? {}),
+          },
+          gripper: {
+            ...defaultPico.gripper,
+            ...(rawPico?.gripper ?? {}),
+          },
+          deadzone: {
+            ...defaultPico.deadzone,
+            ...(rawPico?.deadzone ?? {}),
+          },
+          filter: {
+            ...defaultPico.filter,
+            ...(rawPico?.filter ?? {}),
+          },
+        },
+      },
+    }
+  }
   if ('homeOnStartup' in config.motion) {
     const motion = { ...config.motion }
     delete motion.homeOnStartup
@@ -1462,6 +1538,7 @@ function reportFromSavedEpisode(fallback: RecordQualityReport, episode?: RecordE
     ...(episode.qualityAssessment ? { qualityAssessment: episode.qualityAssessment } : {}),
     ...(typeof episode.maxSkewMs === 'number' ? { maxSkewMs: episode.maxSkewMs } : {}),
     ...(episode.cameraMinFps ? { cameraMinFps: episode.cameraMinFps } : {}),
+    ...(typeof episode.microscopeCaptureFps === 'number' ? { microscopeCaptureFps: episode.microscopeCaptureFps } : {}),
     ...(episode.cameraWorkerFallbacks ? { cameraWorkerFallbacks: episode.cameraWorkerFallbacks } : {}),
     ...(episode.trainingQuality ? { trainingQuality: episode.trainingQuality } : {}),
   }
@@ -3163,8 +3240,8 @@ issueManualAxisMove: (side, axis, direction) => {
   },
 
 /** 计算或执行手动控制的对应逻辑。 */
-issueManualGripperMove: (side, command, targetMm) => {
-    if (command !== 'stop' && command !== 'disable' && rejectUnsafeControl(get, set)) return
+issueManualGripperMove: (side, command, targetMm, options) => {
+    if (command !== 'stop' && command !== 'disable' && command !== 'clear_error' && rejectUnsafeControl(get, set)) return
     const operatorSide = operatorSideForHardwareSide(side)
     const operatorLabel = operatorSideLabel(operatorSide)
     const operatorGripperLabel = operatorSide === 'left' ? '左夹爪' : '右夹爪'
@@ -3197,10 +3274,11 @@ issueManualGripperMove: (side, command, targetMm) => {
         }))
       }
       setGripperProgress('sending')
-      void gripperCommandApi(side, command, targetMm, get().config.gripper.commandForceLimitN)
+      void gripperCommandApi(side, command, targetMm, get().config.gripper.commandForceLimitN, options)
         .then(() => {
           if (get().gripperCommand[side].requestId !== gripperRequestId) return
-          setGripperProgress('accepted', `${operatorLabel}夹爪${command === 'enable' ? '使能' : command === 'disable' ? '断使能' : command === 'open' ? '打开' : command === 'close' ? '闭合' : command === 'home' ? '回零' : command === 'target' ? '目标' : command === 'stop' ? '停止' : ''}命令已接受`)
+          const cmdLabel = command === 'enable' ? '使能' : command === 'disable' ? '断使能' : command === 'open' ? '打开' : command === 'close' ? '闭合' : command === 'home' ? '回零' : command === 'target' ? '目标' : command === 'stop' ? '停止' : command === 'initialize' ? '初始化' : command === 'clear_error' ? '清错' : ''
+          setGripperProgress('accepted', `${operatorLabel}夹爪${cmdLabel}命令已接受`)
           set((current) => ({
             logs: appendLog(current.logs, makeLog('INFO', `${operatorLabel} gripper ${command} accepted by backend`, '[GRIPPER]')),
           }))
@@ -3275,6 +3353,8 @@ issueManualGripperMove: (side, command, targetMm) => {
         home: '回零',
         target: `目标 ${commandTarget.toFixed(1)}mm`,
         stop: '停止',
+        initialize: '初始化',
+        clear_error: '清错',
       }
       return {
         config: nextConfig,

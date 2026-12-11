@@ -12,7 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from importlib import import_module
 from typing import Any, Literal
 
-from backend.core.camera_roles import MICROSCOPE_FPS
+from backend.core.camera_roles import microscope_capture_fps
 from backend.core.config import SettingsService
 from backend.core.schemas import CameraTelemetry, Omega7Telemetry, ProcessStatus, TelemetryFrame
 from backend.services.hardware_service import HardwareService
@@ -59,7 +59,7 @@ class TelemetryHub:
         # 硬件采样放在线程池中，避免慢速 IO 阻塞 WebSocket 发送节奏。
         self._force_future: Future[Any] | None = None
         self._camera_future: Future[Any] | None = None
-        self._cached_cameras: list[CameraTelemetry] = self._offline_cameras("checking")
+        self._cached_cameras: list[CameraTelemetry] = self._offline_cameras("checking", settings.get_config())
         self._shutdown = False
 
     def shutdown(self) -> None:
@@ -86,6 +86,7 @@ class TelemetryHub:
         omega_hands: list[dict[str, Any]] | None = None,
         force_state: dict[str, Any] | None = None,
         native_gripper_status: dict[str, Any] | None = None,
+        pico_teleop_status: dict[str, Any] | None = None,
         hal_ok: bool = True,
         config: dict[str, Any] | None = None,
     ) -> TelemetryFrame:
@@ -150,7 +151,7 @@ class TelemetryHub:
             gripper_status["nativeStatus"] = {
                 key: value for key, value in native_detail.items() if key != "actionHistory"
             }
-        if real_mode and native_gripper_status is not None:
+        if native_gripper_status is not None and (real_mode or bool(native_gripper_status.get("pgeaManaged"))):
             self.apply_native_gripper_status(native_gripper_status, now)
         if real_mode and force_source == "hkvl_serial":
             self._force_sample_voltage = None
@@ -193,6 +194,8 @@ class TelemetryHub:
             danger = 1.1 if self.estop_active else self._danger_index(force_left, force_right, config)
         if self.recording:
             self.frame_count += 1
+        # 同一遥测帧内只采样一次进程 CPU/内存，避免连续两次 psutil.cpu_percent 造成第二次读到 0%。
+        metrics = self._process_metrics() if real_mode else (0.0, 0.0)
         return TelemetryFrame(
             timestamp=int(time.time() * 1000),
             elapsedSec=elapsed,
@@ -211,6 +214,7 @@ class TelemetryHub:
             forceRight=force_right,
             forceStatus=force_status,
             gripperStatus=gripper_status,
+            picoTeleop=dict(pico_teleop_status) if isinstance(pico_teleop_status, dict) else {},
             dangerIndex=danger,
             recording=self.recording,
             episodeCount=self.episode_count,
@@ -220,8 +224,8 @@ class TelemetryHub:
             cameras=self._cameras(elapsed, config),
             teleopHands=self._teleop_hands(elapsed, config, omega_hands, real_mode),
             queueDepth=self._queue_depth(elapsed, real_mode),
-            resource=self._resource_status(elapsed, real_mode),
-            processStatus=self._process_status(elapsed, real_mode),
+            resource=self._resource_status(elapsed, real_mode, metrics=metrics),
+            processStatus=self._process_status(elapsed, real_mode, metrics=metrics),
         )
 
     def apply_axis_move(
@@ -335,9 +339,10 @@ class TelemetryHub:
 
     def _danger_index(self, force_left: list[float], force_right: list[float], config: dict[str, Any]) -> float:
         safety = config["safety"]
-        fxy_stop = float(safety["fxyStopN"])
-        fz_stop = float(safety["fzStopN"])
-        moment_stop = float(safety["momentStopNm"])
+        # 防止配置误填 0 或负数时在 WebSocket 遥测循环中触发除零异常。
+        fxy_stop = max(float(safety.get("fxyStopN", 30.0)), 1e-6)
+        fz_stop = max(float(safety.get("fzStopN", 30.0)), 1e-6)
+        moment_stop = max(float(safety.get("momentStopNm", 1.0)), 1e-6)
         danger = 0.0
         for values in (force_left, force_right):
             danger = max(
@@ -382,7 +387,7 @@ class TelemetryHub:
                 frameAgeMs=29 + math.sin(elapsed * 1.5) * 5,
                 health="ok",
             ),
-        ] + ([CameraTelemetry(key="microscope", label="显微相机", fps=MICROSCOPE_FPS, timestampSkewMs=0,
+        ] + ([CameraTelemetry(key="microscope", label="显微相机", fps=float(microscope_capture_fps(config)), timestampSkewMs=0,
                               frameAgeMs=0, health="ok")] if config.get("cameras", {}).get("microscopeEnabled") else [])
 
     def _teleop_hands(
@@ -525,9 +530,11 @@ class TelemetryHub:
         self,
         elapsed: float,
         real_mode: bool,
+        *,
+        metrics: tuple[float, float] | None = None,
     ) -> dict[Literal["uiFps", "wsHz", "cpuPct", "memMb"], float]:
         if real_mode:
-            cpu_pct, mem_mb = self._process_metrics()
+            cpu_pct, mem_mb = metrics if metrics is not None else self._process_metrics()
             return {"uiFps": 0.0, "wsHz": round(self._ws_hz, 1), "cpuPct": cpu_pct, "memMb": mem_mb}
         return {
             "uiFps": 60,
@@ -536,9 +543,15 @@ class TelemetryHub:
             "memMb": 520 + math.cos(elapsed * 0.25) * 30,
         }
 
-    def _process_status(self, elapsed: float, real_mode: bool) -> list[ProcessStatus]:
+    def _process_status(
+        self,
+        elapsed: float,
+        real_mode: bool,
+        *,
+        metrics: tuple[float, float] | None = None,
+    ) -> list[ProcessStatus]:
         if real_mode:
-            backend_cpu, backend_mem = self._process_metrics()
+            backend_cpu, backend_mem = metrics if metrics is not None else self._process_metrics()
             return [
                 ProcessStatus(
                     name="hal",

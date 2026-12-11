@@ -16,7 +16,7 @@ import {
   ShieldAlert,
   Usb,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   UiButton,
   UiField,
@@ -99,7 +99,7 @@ export function TeleopHandCard({
  const setGravityCompensation = (value: boolean) => updateTeleop(side === 'left' ? { leftGravityCompensation: value } : { rightGravityCompensation: value })
  /** 设置当前流程的对应状态。 */
  const setForceFeedback = (value: boolean) => updateTeleop(side === 'left' ? { leftForceFeedback: value } : { rightForceFeedback: value })
- /** 璁剧疆褰撳墠娴佺▼鐨勫搴旂姸鎬併€?*/
+ /** 设置当前流程的对应状态。 */
  const setGravityScale = (value: number) => updateTeleop(side === 'left' ? { leftGravityScale: value } : { rightGravityScale: value })
   // HAL 按目标硬件臂读取轴缩放和轴开关；卡片按操作视角排列，交换通道时必须写目标硬件侧。
   const axisOutputScale = hardwareSide === 'left' ? config.teleop.leftAxisOutputScale : config.teleop.rightAxisOutputScale
@@ -132,10 +132,17 @@ export function TeleopHandCard({
   const [connectSyncPending, setConnectSyncPending] = useState(false)
   const [connectionHint, setConnectionHint] = useState('')
   const teleopConnectPending = connectionPending || connectSyncPending
-  if (connectSyncPending && (!logicalConnected || connected)) {
-    setConnectSyncPending(false)
-    setConnectionPending(false)
-  }
+  useEffect(() => {
+    if (!connectSyncPending) return undefined
+    return useTelemetryStore.subscribe((state) => {
+      const live = state.telemetryLink.state === 'live' && state.frame.wsOk && state.frame.halOk
+      const hand = live ? state.frame.teleopHands.find((item) => item.side === side) : undefined
+      const lc = side === 'left' ? state.config.teleop.leftConnected : state.config.teleop.rightConnected
+      if (!lc || Boolean(hand?.connected)) {
+        setConnectSyncPending(false)
+      }
+    })
+  }, [connectSyncPending, side])
   const liveOpenId = handState?.openId ?? openId
   const deviceId = physicalConnected === null ? '-' : handState?.deviceId ?? '-'
   const omegaSummary = `OpenID ${liveOpenId} / device ${deviceId}`
@@ -213,7 +220,6 @@ export function TeleopHandCard({
       return
     }
     const generation = useTelemetryStore.getState().controlSafety.generation
-    let waitForTelemetry = false
     // 目标臂未使能时先随动使能并等遥测确认，再发连接；后端仍要求连接前目标臂已全部使能。
     const before = useTelemetryStore.getState()
     if (motionDeviceState(before.frame, before.telemetryLink, hardwareSide) !== 'enabled') setConnectionHint('正在确认目标臂使能')
@@ -244,8 +250,10 @@ export function TeleopHandCard({
         const nextConnected = payload.data?.connected ?? true
         setConnected(nextConnected)
         if (payload.data?.backgroundSync) {
-          if (nextConnected) {
-            waitForTelemetry = true
+          const latest = useTelemetryStore.getState()
+          const liveNow = latest.telemetryLink.state === 'live' && latest.frame.wsOk && latest.frame.halOk
+          const handNow = liveNow ? latest.frame.teleopHands.find((item) => item.side === side) : undefined
+          if (nextConnected && !handNow?.connected) {
             setConnectSyncPending(true)
           }
           setConnectionHint(`${nextConnected ? '逻辑已连接' : '连接被拒绝'} · 后台同步中，等待遥测刷新${payload.data?.message ? ` · ${payload.data.message}` : ''}`)
@@ -264,7 +272,7 @@ export function TeleopHandCard({
         injectLog('ERROR', `${sideSpec.shortLabel} Omega.7 connect failed: ${message}`, '[HAL]')
       })
       .finally(() => {
-        if (!waitForTelemetry) setConnectionPending(false)
+        setConnectionPending(false)
       })
   }
   /** 设置当前流程的对应状态。 */

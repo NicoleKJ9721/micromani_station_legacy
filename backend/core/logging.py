@@ -73,6 +73,7 @@ class LogService:
         max_log_files: int = 50,
         max_log_total_bytes: int = 256 * 1024 * 1024,
     ) -> None:
+        self._lock = threading.Lock()
         self._max_entries = max_entries
         self._entries: deque[LogEntry] = deque(maxlen=max_entries)
         self._cursor = 0
@@ -100,14 +101,18 @@ class LogService:
             return
         log_dir = self._log_file_path.parent
         current = self._log_file_path.resolve()
-        candidates = sorted(
-            (path for path in log_dir.glob("appstation-m0-*.log") if path.is_file()),
-            key=lambda path: path.stat().st_mtime,
+        # 当前会话日志始终保留并计入文件数上限，其余旧日志按纳秒修改时间由新到旧裁剪。
+        all_files = [path for path in log_dir.glob("appstation-m0-*.log") if path.is_file()]
+        current_files = [path for path in all_files if path.resolve() == current]
+        other_files = sorted(
+            (path for path in all_files if path.resolve() != current),
+            key=lambda path: path.stat().st_mtime_ns,
             reverse=True,
         )
-        kept: list[Path] = []
-        for index, path in enumerate(candidates):
-            if max_log_files > 0 and index >= max_log_files and path.resolve() != current:
+        other_limit = max(0, max_log_files - len(current_files)) if max_log_files > 0 else len(other_files)
+        kept: list[Path] = list(current_files)
+        for index, path in enumerate(other_files):
+            if max_log_files > 0 and index >= other_limit:
                 try:
                     path.unlink()
                 except OSError:
@@ -130,12 +135,13 @@ class LogService:
                 pass
 
     def append(self, channel: LogChannel, level: LogLevel, msg: str) -> LogEntry:
-        self._cursor += 1
-        entry = LogEntry(id=self._cursor, ts=self._clock_ms(), channel=channel, level=level, msg=msg)
-        self._entries.append(entry)
-        if self._log_file_path is not None:
-            self._file_queue.put(f"{entry.ts} {entry.channel} {entry.level} {entry.msg}\n")
-        return entry
+        with self._lock:
+            self._cursor += 1
+            entry = LogEntry(id=self._cursor, ts=self._clock_ms(), channel=channel, level=level, msg=msg)
+            self._entries.append(entry)
+            if self._log_file_path is not None:
+                self._file_queue.put(f"{entry.ts} {entry.channel} {entry.level} {entry.msg}\n")
+            return entry
 
     def _file_writer(self) -> None:
         """后台线程：文件保持打开，按批写入并刷新；写失败时下一批重新打开。"""
@@ -185,27 +191,35 @@ class LogService:
         rate_ms: int | None = None,
         **fields: Any,
     ) -> LogEntry | None:
-        mono = self._monotonic_ms()
-        if rate_key is not None and rate_ms is not None:
-            last = self._last_rate_log_ms.get(rate_key)
-            if last is not None and mono - last < rate_ms:
-                return None
-            self._last_rate_log_ms[rate_key] = mono
-        base_fields: dict[str, Any] = {
-            "component": component,
-            "event": event,
-            "seq": self._cursor + 1,
-            "monoMs": mono,
-            "session_id": self.session_id,
-            "op_id": op_id or "-",
-        }
-        base_fields.update(fields)
-        message = " ".join(f"{key}={_format_log_value(value)}" for key, value in base_fields.items())
-        return self.append(log_channel, level, message)
+        with self._lock:
+            mono = self._monotonic_ms()
+            if rate_key is not None and rate_ms is not None:
+                last = self._last_rate_log_ms.get(rate_key)
+                if last is not None and mono - last < rate_ms:
+                    return None
+                self._last_rate_log_ms[rate_key] = mono
+            seq = self._cursor + 1
+            base_fields: dict[str, Any] = {
+                "component": component,
+                "event": event,
+                "seq": seq,
+                "monoMs": mono,
+                "session_id": self.session_id,
+                "op_id": op_id or "-",
+            }
+            base_fields.update(fields)
+            message = " ".join(f"{key}={_format_log_value(value)}" for key, value in base_fields.items())
+            self._cursor = seq
+            entry = LogEntry(id=self._cursor, ts=self._clock_ms(), channel=log_channel, level=level, msg=message)
+            self._entries.append(entry)
+            if self._log_file_path is not None:
+                self._file_queue.put(f"{entry.ts} {entry.channel} {entry.level} {entry.msg}\n")
+            return entry
 
     def new_op_id(self, prefix: str) -> str:
-        self._op_counters[prefix] += 1
-        return f"{prefix}_{self._op_counters[prefix]}"
+        with self._lock:
+            self._op_counters[prefix] += 1
+            return f"{prefix}_{self._op_counters[prefix]}"
 
     def info(self, channel: LogChannel, msg: str) -> LogEntry:
         return self.append(channel, "INFO", msg)
@@ -220,10 +234,12 @@ class LogService:
         return self.append(channel, "ERROR", msg)
 
     def entries_after(self, last_id: int) -> list[LogEntry]:
-        return [entry for entry in self._entries if entry.id > last_id]
+        with self._lock:
+            return [entry for entry in self._entries if entry.id > last_id]
 
     def list_entries(self) -> list[LogEntry]:
-        return list(self._entries)
+        with self._lock:
+            return list(self._entries)
 
 
 @dataclass

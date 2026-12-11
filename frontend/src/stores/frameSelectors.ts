@@ -67,6 +67,7 @@ export type HardwareStatusFrameSlice = Pick<
   | 'forceStatus'
   | 'gripperStatus'
   | 'teleopHands'
+  | 'picoTeleop'
 >
 
 export function hardwareStatusFrameSlice(frame: TelemetryFrame): HardwareStatusFrameSlice {
@@ -77,6 +78,7 @@ export function hardwareStatusFrameSlice(frame: TelemetryFrame): HardwareStatusF
     forceStatus: frame.forceStatus,
     gripperStatus: frame.gripperStatus,
     teleopHands: frame.teleopHands,
+    picoTeleop: frame.picoTeleop,
   }
 }
 
@@ -87,6 +89,7 @@ export function hardwareStatusFrameEqual(a: HardwareStatusFrameSlice, b: Hardwar
     && a.forceStatus === b.forceStatus
     && a.gripperStatus === b.gripperStatus
     && a.teleopHands === b.teleopHands
+    && a.picoTeleop === b.picoTeleop
 }
 
 /** PreCheck 只需这些字段做步骤判定。 */
@@ -96,6 +99,7 @@ export type PreCheckFrameSlice = Pick<
   | 'wsOk'
   | 'cameras'
   | 'teleopHands'
+  | 'picoTeleop'
   | 'forceLeft'
   | 'forceRight'
   | 'forceStatus'
@@ -109,6 +113,7 @@ export function preCheckFrameSlice(frame: TelemetryFrame): PreCheckFrameSlice {
     wsOk: frame.wsOk,
     cameras: frame.cameras,
     teleopHands: frame.teleopHands,
+    picoTeleop: frame.picoTeleop,
     forceLeft: frame.forceLeft,
     forceRight: frame.forceRight,
     forceStatus: frame.forceStatus,
@@ -122,6 +127,7 @@ export function preCheckFrameEqual(a: PreCheckFrameSlice, b: PreCheckFrameSlice)
     && a.wsOk === b.wsOk
     && a.cameras === b.cameras
     && a.teleopHands === b.teleopHands
+    && a.picoTeleop === b.picoTeleop
     && a.forceLeft === b.forceLeft
     && a.forceRight === b.forceRight
     && a.forceStatus?.source === b.forceStatus?.source
@@ -131,15 +137,16 @@ export function preCheckFrameEqual(a: PreCheckFrameSlice, b: PreCheckFrameSlice)
     && a.motionAxisEnabled === b.motionAxisEnabled
 }
 
-/** 遥操作卡片需要主手与轴使能反馈。 */
+/** 遥操作卡片需要主手、PICO-4 与轴使能反馈。 */
 export type TeleopHandFrameSlice = Pick<
   TelemetryFrame,
-  'teleopHands' | 'motionEnabled' | 'motionAxisEnabled'
+  'teleopHands' | 'picoTeleop' | 'motionEnabled' | 'motionAxisEnabled'
 >
 
 export function teleopHandFrameSlice(frame: TelemetryFrame): TeleopHandFrameSlice {
   return {
     teleopHands: frame.teleopHands,
+    picoTeleop: frame.picoTeleop,
     motionEnabled: frame.motionEnabled,
     motionAxisEnabled: frame.motionAxisEnabled,
   }
@@ -147,6 +154,7 @@ export function teleopHandFrameSlice(frame: TelemetryFrame): TeleopHandFrameSlic
 
 export function teleopHandFrameEqual(a: TeleopHandFrameSlice, b: TeleopHandFrameSlice) {
   return a.teleopHands === b.teleopHands
+    && a.picoTeleop === b.picoTeleop
     && a.motionEnabled === b.motionEnabled
     && a.motionAxisEnabled === b.motionAxisEnabled
 }

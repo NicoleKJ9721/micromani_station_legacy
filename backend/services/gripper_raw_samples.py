@@ -22,6 +22,8 @@ from typing import Any
 
 from backend.core.gripper_contact import ContactFrame, detect_contact_events
 from backend.core.jodell_modbus import GOBJ_CONTACT_CLOSING, GOBJ_CONTACT_OPENING, gap_mm_for_position_raw
+from backend.core.pgea_modbus import GripState, pgea_permille_to_mm
+from backend.services.pgea_gripper_service import PGEA_SAMPLE_HISTORY_FORMAT
 
 GRIPPER_SAMPLE_HISTORY_FORMAT = "seq_monotonicUs_halTs_pv_sv_cv_pos_cur_act_gto_sta_obj_fault_v1"
 HARDWARE_SIDES = ("left", "right")
@@ -51,13 +53,22 @@ class GripperRawSample:
     gSTA: int
     gOBJ: int
     fault: int
+    protocol: str = "jodell"
+    temperature_c: int | None = None
+
+
+def sample_gap_mm(sample: GripperRawSample, stroke_mm: float) -> float:
+    if sample.protocol == "pgea":
+        return pgea_permille_to_mm(sample.position_raw, stroke_mm)
+    return gap_mm_for_position_raw(sample.position_raw, stroke_mm)
 
 
 def parse_sample_history(native_status: Any) -> dict[str, list[GripperRawSample]]:
-    """解析 HAL gripperSampleHistory；格式不认识时返回空，不猜测字段含义。"""
+    """解析 HAL/PGEA gripperSampleHistory；格式不认识时返回空，不猜测字段含义。"""
     if not isinstance(native_status, Mapping):
         return {}
-    if native_status.get("gripperSampleHistoryFormat") != GRIPPER_SAMPLE_HISTORY_FORMAT:
+    fmt = native_status.get("gripperSampleHistoryFormat")
+    if fmt not in (GRIPPER_SAMPLE_HISTORY_FORMAT, PGEA_SAMPLE_HISTORY_FORMAT):
         return {}
     history = native_status.get("gripperSampleHistory")
     if not isinstance(history, Mapping):
@@ -69,6 +80,35 @@ def parse_sample_history(native_status: Any) -> dict[str, list[GripperRawSample]
             continue
         samples: list[GripperRawSample] = []
         for row in rows:
+            if fmt == PGEA_SAMPLE_HISTORY_FORMAT:
+                if not isinstance(row, list) or len(row) != 12:
+                    continue
+                try:
+                    values = [int(value) for value in row]
+                except (TypeError, ValueError):
+                    continue
+                seq, monotonic_us, pv, sv, cv, permille, cur, init_st, grip_st, err, temp, enabled = values
+                if seq <= 0 or monotonic_us <= 0:
+                    continue
+                samples.append(GripperRawSample(
+                    side,
+                    seq,
+                    monotonic_us / 1_000_000.0,
+                    False,
+                    pv == 1,
+                    sv == 1,
+                    cv == 1,
+                    permille,
+                    cur,
+                    enabled,
+                    1 if init_st == 1 else 0,
+                    init_st,
+                    grip_st,
+                    err,
+                    protocol="pgea",
+                    temperature_c=None if temp <= -999 else temp,
+                ))
+                continue
             if not isinstance(row, list) or len(row) != 13:
                 continue
             try:
@@ -92,8 +132,10 @@ def history_reply_error(reply: Any, *, request: Mapping[str, Any] | None = None)
     """
     if not isinstance(reply, Mapping):
         return "reply is not an object"
-    if reply.get("gripperSampleHistoryFormat") != GRIPPER_SAMPLE_HISTORY_FORMAT:
-        return f"unknown history format: {reply.get('gripperSampleHistoryFormat')!r}"
+    fmt = reply.get("gripperSampleHistoryFormat")
+    if fmt not in (GRIPPER_SAMPLE_HISTORY_FORMAT, PGEA_SAMPLE_HISTORY_FORMAT):
+        return f"unknown history format: {fmt!r}"
+    expected_cols = 12 if fmt == PGEA_SAMPLE_HISTORY_FORMAT else 13
     history = reply.get("gripperSampleHistory")
     if not isinstance(history, Mapping):
         return "gripperSampleHistory missing"
@@ -110,13 +152,13 @@ def history_reply_error(reply: Any, *, request: Mapping[str, Any] | None = None)
         if not isinstance(rows, list):
             return f"{side} history is not a list"
         for row in rows:
-            if (not isinstance(row, list) or len(row) != 13 or not all(type(value) is int for value in row)
+            if (not isinstance(row, list) or len(row) != expected_cols or not all(type(value) is int for value in row)
                     or row[0] <= 0 or row[1] <= 0):
                 return f"{side} history row malformed"
         if request is not None:
             cursor_key = "afterSeqLeft" if side == "left" else "afterSeqRight"
             after = request[cursor_key] if instance == request["instanceId"] else 0
-            # 同一实例从请求游标往后读。合法空增量要与 HAL 声明的最新序号一致。
+            # 同一实例从请求游标往后读。合法空增量要与声明的最新序号一致。
             for row in rows:
                 if row[0] <= after:
                     return f"{side} history sequence does not advance"
@@ -127,7 +169,9 @@ def history_reply_error(reply: Any, *, request: Mapping[str, Any] | None = None)
 
 
 def sample_in_contact_state(sample: GripperRawSample) -> bool:
-    """gOBJ 只在 gGTO=1（正在执行到位命令）时有效；1/2 表示手指因接触物体停止。"""
+    """接触状态判断：PGEA 以 grip_state==GRASPED 为准，Jodell 以 gGTO=1 且 gOBJ in (1,2) 为准。"""
+    if sample.protocol == "pgea":
+        return sample.status_valid and sample.gOBJ == int(GripState.GRASPED)
     return sample.status_valid and sample.gGTO == 1 and sample.gOBJ in (GOBJ_CONTACT_OPENING, GOBJ_CONTACT_CLOSING)
 
 
@@ -315,7 +359,7 @@ def idle_start_blocker(
         label = "硬件左" if side == "left" else "硬件右"
         samples = collector.recent(side, IDLE_WINDOW_S)
         if not samples:
-            return f"{label}夹爪没有结构化读数（需 gripper.workerTransport=modbus）"
+            return f"{label}夹爪没有结构化读数（需 PGEA 串口或 gripper.workerTransport=modbus）"
         if now_s - samples[-1].monotonic_s > IDLE_MAX_AGE_S:
             return f"{label}夹爪读数过期 {1000 * (now_s - samples[-1].monotonic_s):.0f} ms"
         if len(samples) < IDLE_MIN_SAMPLES:
@@ -330,7 +374,7 @@ def idle_start_blocker(
                 return f"{label}夹爪故障码 0x{sample.fault:02X}"
             if sample_in_contact_state(sample):
                 return f"{label}夹爪报告接触物体（gOBJ={sample.gOBJ}），两指间可能有东西"
-            gap = gap_mm_for_position_raw(sample.position_raw, stroke_mm)
+            gap = sample_gap_mm(sample, stroke_mm)
             if abs(gap - expected_gap_mm) > gap_tolerance_mm:
                 return f"{label}夹爪实际开口 {gap:.1f} mm，需接近 {expected_gap_mm:g} mm"
         threshold = thresholds_raw.get(side)
@@ -392,7 +436,7 @@ def episode_rows(snapshot: Mapping[str, Any], sides: Iterable[str], *, stroke_mm
                 "status_valid": sample.status_valid,
                 "current_valid": sample.current_valid,
                 "position_raw": sample.position_raw,
-                "gap_mm": gap_mm_for_position_raw(sample.position_raw, stroke_mm) if sample.position_valid
+                "gap_mm": sample_gap_mm(sample, stroke_mm) if sample.position_valid
                 else math.nan,
                 "current_raw": sample.current_raw,
                 "gACT": sample.gACT,
@@ -440,11 +484,15 @@ def contact_events(snapshot: Mapping[str, Any], sides: Iterable[str], *, stroke_
                 continue
             frames = [
                 ContactFrame(
-                    gap_mm=gap_mm_for_position_raw(sample.position_raw, stroke_mm),
+                    gap_mm=sample_gap_mm(sample, stroke_mm),
                     commanded_gap_mm=_commanded_at(targets, stamps, index, sample.monotonic_s),
                     gobj=sample.gOBJ if sample.status_valid else None,
                     current_raw=float(sample.current_raw) if sample.current_valid else None,
-                    gripper_moving=sample.gGTO == 1 if sample.status_valid else None,
+                    gripper_moving=(
+                        sample.gOBJ in (int(GripState.MOVING), int(GripState.GRASPED))
+                        if sample.protocol == "pgea" and sample.status_valid
+                        else (sample.gGTO == 1 if sample.status_valid else None)
+                    ),
                 )
                 for sample in samples
             ]
@@ -471,7 +519,7 @@ def contact_events(snapshot: Mapping[str, Any], sides: Iterable[str], *, stroke_
                     "evidence": event["evidence"],
                     "candidate": event["candidate"],
                     "minGapMm": round(
-                        min(gap_mm_for_position_raw(sample.position_raw, stroke_mm) for sample in kept), 4),
+                        min(sample_gap_mm(sample, stroke_mm) for sample in kept), 4),
                     "peakCurrentRaw": float(peak.current_raw) if peak is not None else None,
                     "peakSeq": peak.seq if peak is not None else None,
                 })

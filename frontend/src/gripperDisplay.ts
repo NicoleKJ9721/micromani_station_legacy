@@ -59,6 +59,13 @@ export function gripperFeedbackHealth(
   if (!status) return 'unknown'
   const sideStatus = status.sides?.[side]
   if (!sideStatus) return 'unknown'
+  if (status.pgeaManaged) {
+    if (sideStatus.ok === false || sideStatus.thermalState === 'critical' || (sideStatus.errorCode ?? 0) !== 0) return 'error'
+    if (sideStatus.ok === true && status.running === true) {
+      return sideStatus.initialized === false ? 'pending' : 'ok'
+    }
+    return 'pending'
+  }
   if (status.nativeManaged && status.command?.transport === 'modbus') {
     // 后端按采样时钟剔除过期读数。保留上次命令结果，只用当前寄存器判断反馈。
     const sample = sideStatus.sample
@@ -91,7 +98,7 @@ export function gripperFeedbackTone(health: GripperFeedbackHealth) {
 
 export function gripperCommandProgressLabel(progress: GripperCommandProgress) {
   if (progress.phase === 'sending') {
-    const cmd = progress.command === 'enable' ? '使能' : progress.command === 'disable' ? '断使能' : progress.command === 'open' ? '打开' : progress.command === 'close' ? '闭合' : progress.command === 'home' ? '回零' : progress.command === 'target' ? '目标' : progress.command === 'stop' ? '停止' : '命令'
+    const cmd = progress.command === 'enable' ? '使能' : progress.command === 'disable' ? '断使能' : progress.command === 'open' ? '打开' : progress.command === 'close' ? '闭合' : progress.command === 'home' ? '回零' : progress.command === 'target' ? '目标' : progress.command === 'stop' ? '停止' : progress.command === 'initialize' ? '初始化' : progress.command === 'clear_error' ? '清错' : '命令'
     return `正在发送${cmd}`
   }
   if (progress.phase === 'accepted') return progress.message || '命令已接受'

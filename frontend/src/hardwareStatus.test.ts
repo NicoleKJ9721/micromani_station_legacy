@@ -67,6 +67,7 @@ describe('hardware status projection', () => {
     const config = structuredClone(defaultConfig)
     config.hal.baseUrl = 'http://localhost:8091'
     config.force.source = 'hkvl_serial'
+    config.teleop.source = 'omega7'
 
     const rows = deriveHardwareStatusRows(healthyFrame(), config, liveLink())
 

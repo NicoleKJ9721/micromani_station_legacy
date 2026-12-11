@@ -65,7 +65,7 @@ describe('夹爪三套展示语义', () => {
     expect(card.getAllByText('已请求断使能').length).toBeGreaterThan(0)
     expect(card.getAllByText('反馈待确认').length).toBeGreaterThan(0)
 
-    fireEvent.click(card.getByRole('button', { name: '手动下发使能' }))
+    fireEvent.click(card.getByRole('button', { name: '使能' }))
     expect(card.getByRole('status', { name: '左臂夹爪命令进度' })).toHaveTextContent('正在发送使能')
     expect(card.getAllByText('已请求使能').length).toBeGreaterThan(0)
     expect(card.queryByText('反馈正常')).not.toBeInTheDocument()

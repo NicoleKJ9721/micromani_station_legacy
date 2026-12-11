@@ -12,7 +12,7 @@ DEFAULT_ICF_TARGET_MIN_GAP_MM = 1.02
 
 def gripper_stroke_mm(config: dict[str, Any]) -> float:
     gripper = config.get("gripper", {}) if isinstance(config.get("gripper"), dict) else {}
-    return max(0.001, float(gripper.get("strokeMm", 26.0)))
+    return max(0.001, float(gripper.get("strokeMm", 10.0)))
 
 
 def icf_target_protection_enabled(config: dict[str, Any]) -> bool:

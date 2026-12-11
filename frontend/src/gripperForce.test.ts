@@ -12,6 +12,10 @@ import type { AppConfig, GripperForceCalibration } from './types'
 
 function configWith(calibration: GripperForceCalibration | null): AppConfig {
   const config = structuredClone(defaultConfig)
+  config.gripper.driver = 'jodell'
+  config.gripper.leftSlaveId = 10
+  config.gripper.rightSlaveId = 9
+  config.gripper.strokeMm = 26
   config.gripper.forceCalibration = { applyCommandForceLimit: false, left: calibration, right: null }
   return config
 }

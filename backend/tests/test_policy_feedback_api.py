@@ -17,7 +17,7 @@ def feedback_app(tmp_path, monkeypatch):
     monkeypatch.setenv("APPSTATION_DISABLE_CAMERA_PROBE", "1")
     app = create_app(tmp_path)
     config = app.state.settings.get_config()
-    config["gripper"].update(leftEnabled=True, rightEnabled=False, targetLeftMm=19.0)
+    config["gripper"].update(driver="jodell", strokeMm=26.0, leftEnabled=True, rightEnabled=False, targetLeftMm=19.0)
     app.state.settings.save_config(config)
     app.state.telemetry.gripper_positions = [19.0, 13.0]
     native = {

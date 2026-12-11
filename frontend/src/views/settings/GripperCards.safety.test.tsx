@@ -49,7 +49,7 @@ describe.each(['settings', 'manual'] as const)('%s 夹爪卡的安全操作边�
   it.each(['pending', 'expired'] as const)('真实模式租约 %s 时拒绝启动动作并保留停止', (status) => {
     useTelemetryStore.setState({ controlLease: { ...initialControlLease(), status } })
     const { issue } = renderCard(kind)
-    for (const name of [kind === 'settings' ? '手动下发使能' : '使能', '执行目标', '打开', '闭合', '回零']) {
+    for (const name of ['使能', '执行目标', '打开', '闭合', '回零']) {
       expect(screen.getByRole('button', { name })).toBeDisabled()
       fireEvent.click(screen.getByRole('button', { name }))
     }
@@ -66,7 +66,7 @@ describe.each(['settings', 'manual'] as const)('%s 夹爪卡的安全操作边�
       frame: { ...state.frame, forceStatus: { safety: { latched: mode === 'force', reason: '力安全锁存' } } },
     }))
     const { issue } = renderCard(kind)
-    for (const name of [kind === 'settings' ? '手动下发使能' : '使能', '执行目标', '打开', '闭合', '回零']) {
+    for (const name of ['使能', '执行目标', '打开', '闭合', '回零']) {
       const button = screen.getByRole('button', { name })
       expect(button).toBeDisabled()
       fireEvent.click(button)
@@ -82,7 +82,7 @@ describe.each(['settings', 'manual'] as const)('%s 夹爪卡的安全操作边�
   it('保护状态仍允许断使能', () => {
     useTelemetryStore.setState({ controlSafety: { ...initialControlSafety(), emergencyRequested: true } })
     const { issue } = renderCard(kind, true)
-    const disable = screen.getByRole('button', { name: kind === 'settings' ? '手动断使能' : '断使能' })
+    const disable = screen.getByRole('button', { name: '断使能' })
     expect(disable).toBeEnabled()
     fireEvent.click(disable)
     expect(issue).toHaveBeenCalledWith('right', 'disable', undefined)

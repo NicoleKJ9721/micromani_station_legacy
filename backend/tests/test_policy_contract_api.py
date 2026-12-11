@@ -60,6 +60,8 @@ def test_policy_observation_converts_pulses_after_hardware_origin_math(app, monk
                      for side, value in (("left", 4.5), ("right", 5.5))},
     }})
     config = app.state.settings.get_config()
+    config["gripper"].update(driver="jodell", strokeMm=26.0)
+    app.state.settings.save_config(config, emit_log=False)
     expected_positions = relative_motion_positions(config, positions, pulses)
     result = TestClient(app).get("/api/policy/observation").json()["data"]
     assert result["pulses"] == hardware_to_dataset_motion(pulses)

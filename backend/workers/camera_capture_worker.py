@@ -178,8 +178,9 @@ class _CameraCaptureWorker:
             if self.fourcc == "MJPG" and not microscope_mode_matches(
                 self._safe_get("CAP_PROP_FRAME_WIDTH"), self._safe_get("CAP_PROP_FRAME_HEIGHT"),
                 self._safe_get("CAP_PROP_FPS"),
+                expected_fps=self.fps,
             ):
-                last_error = f"{label} 未能协商显微相机 3840×2160 / {MICROSCOPE_FPS} fps"
+                last_error = f"{label} 未能协商显微相机 3840×2160 / {self.fps:g} fps"
                 capture.release()
                 self.capture = None
                 continue

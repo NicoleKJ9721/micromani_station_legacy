@@ -506,6 +506,11 @@ class SettingsService:
             raw_motion = data.get("motion", {}) if isinstance(data, dict) else {}
             raw_cameras = data.get("cameras", {}) if isinstance(data, dict) else {}
             raw_force = data.get("force", {}) if isinstance(data, dict) else {}
+            raw_gripper = data.get("gripper", {}) if isinstance(data, dict) else {}
+            has_pgea_gripper_schema = (
+                isinstance(raw_gripper, dict)
+                and ("driver" in raw_gripper or "model" in raw_gripper)
+            )
             has_current_teleop_strategy = (
                 isinstance(raw_teleop, dict)
                 and raw_teleop.get("strategyVersion") == ICF_TELEOP_STRATEGY_VERSION
@@ -533,6 +538,7 @@ class SettingsService:
                 has_current_home_reference_strategy,
                 has_current_camera_tuning_defaults,
                 has_axis_sign_calibration,
+                has_pgea_gripper_schema,
             )
             force = merged.get("force", {})
             if isinstance(force, dict) and str(force.get("source", "hkvl_serial")).lower() == "hkvl_serial":
@@ -905,6 +911,7 @@ class SettingsService:
         has_current_home_reference_strategy: bool,
         has_current_camera_tuning_defaults: bool,
         has_axis_sign_calibration: bool,
+        has_pgea_gripper_schema: bool = True,
     ) -> dict[str, Any]:
         force = config.get("force", {})
         if isinstance(force, dict) and not has_axis_sign_calibration:
@@ -946,12 +953,16 @@ class SettingsService:
             if isinstance(safety, dict):
                 safety["yawSoftLimitDeg"] = 7
             gripper = config.get("gripper", {})
-            if isinstance(gripper, dict):
-                gripper["leftPort"] = "COM8"
-                gripper["rightPort"] = "COM9"
-                gripper["leftSlaveId"] = 10
-                gripper["rightSlaveId"] = 9
-                gripper["strokeMm"] = 26
+            if isinstance(gripper, dict) and not has_pgea_gripper_schema:
+                gripper.setdefault("leftPort", "COM8")
+                gripper.setdefault("rightPort", "COM9")
+                gripper["model"] = "PGEA-2-10-O-S"
+                gripper["driver"] = "pgea"
+                gripper["leftSlaveId"] = 1
+                gripper["rightSlaveId"] = 1
+                gripper["strokeMm"] = 10.0
+                gripper["workerTransport"] = "pgea_serial"
+                gripper["processWorkersEnabled"] = False
             gripper_teleop = teleop.get("gripperTeleop", {})
             if isinstance(gripper_teleop, dict):
                 gripper_teleop["enabled"] = True
@@ -1225,6 +1236,33 @@ class SettingsService:
         gripper = config.get("gripper", {})
         if isinstance(gripper, dict):
             gripper.pop("sampleMode", None)
+            # 从旧版 Jodell 配置升级到 PGEA-2-10-O-S：保留 COM 口，只迁移旧 26 mm / 从站 10,9 默认值。
+            if not has_pgea_gripper_schema:
+                gripper["model"] = "PGEA-2-10-O-S"
+                gripper["driver"] = "pgea"
+                if _float_close(gripper.get("strokeMm"), 26.0):
+                    gripper["strokeMm"] = 10.0
+                if gripper.get("leftSlaveId") == 10:
+                    gripper["leftSlaveId"] = 1
+                if gripper.get("rightSlaveId") == 9:
+                    gripper["rightSlaveId"] = 1
+                if gripper.get("workerTransport") in {"dll", "modbus"}:
+                    gripper["workerTransport"] = "pgea_serial"
+                gripper["processWorkersEnabled"] = False
+                stroke = float(gripper.get("strokeMm", 10.0))
+                for key in ("targetLeftMm", "targetRightMm"):
+                    try:
+                        gripper[key] = min(max(float(gripper.get(key, stroke)), 0.0), stroke)
+                    except (TypeError, ValueError):
+                        gripper[key] = stroke
+                storage_cfg = config.get("storage", {})
+                if isinstance(storage_cfg, dict) and "recordStartGripperMm" in storage_cfg:
+                    try:
+                        start_mm = float(storage_cfg["recordStartGripperMm"])
+                        if start_mm > stroke or _float_close(start_mm, 26.0):
+                            storage_cfg["recordStartGripperMm"] = stroke
+                    except (TypeError, ValueError):
+                        storage_cfg["recordStartGripperMm"] = stroke
         return config
 
     def _uses_legacy_motion_profile(self, profile: object) -> bool:

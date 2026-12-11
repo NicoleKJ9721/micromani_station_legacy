@@ -759,7 +759,7 @@ describe('AppStation M0 frontend', () => {
     const gripperTeleopStrips = document.querySelectorAll('.gripper-teleop-strip')
     expect(gripperTeleopStrips.length).toBeGreaterThanOrEqual(2)
     expect(gripperTeleopStrips[0].textContent).toContain('COM9')
-    expect(gripperTeleopStrips[0].textContent).toContain('slave 9')
+    expect(gripperTeleopStrips[0].textContent).toContain('slave 1')
 
     fireEvent.click(screen.getByRole('tab', { name: '视觉' }))
     const cameraRows = document.querySelectorAll('.camera-tuning-control-row')
@@ -1162,7 +1162,7 @@ describe('AppStation M0 frontend', () => {
       diagnostics: state.diagnostics.map((item) => (item.key === 'omega7' ? { ...item, status: 'ok' } : item)),
       config: {
         ...state.config,
-        teleop: { ...state.config.teleop, leftConnected: true, rightConnected: true },
+        teleop: { ...state.config.teleop, source: 'omega7', leftConnected: true, rightConnected: true },
       },
       frame: {
         ...state.frame,
@@ -1187,8 +1187,8 @@ describe('AppStation M0 frontend', () => {
     useTelemetryStore.setState((state) => ({
       config: {
         ...state.config,
-        gripper: { ...state.config.gripper, leftEnabled: false },
-        teleop: { ...state.config.teleop, leftConnected: true },
+        gripper: { ...state.config.gripper, driver: 'jodell', leftEnabled: false },
+        teleop: { ...state.config.teleop, source: 'omega7', leftConnected: true },
       },
     }))
     await renderApp()
@@ -1211,7 +1211,7 @@ describe('AppStation M0 frontend', () => {
       config: {
         ...state.config,
         force: { ...state.config.force, source: 'nidaq' },
-        teleop: { ...state.config.teleop, leftConnected: true, rightConnected: true },
+        teleop: { ...state.config.teleop, source: 'omega7', leftConnected: true, rightConnected: true },
       },
       frame: {
         ...state.frame,
@@ -1526,7 +1526,11 @@ describe('AppStation M0 frontend', () => {
     window.history.pushState({}, '', '/record')
     useTelemetryStore.setState((state) => ({
       telemetryLink: { state: 'live', lastFrameReceivedAt: Date.now() },
-      config: { ...state.config, force: { ...state.config.force, source: 'nidaq' } },
+      config: {
+        ...state.config,
+        force: { ...state.config.force, source: 'nidaq' },
+        teleop: { ...state.config.teleop, source: 'omega7' },
+      },
       diagnostics: state.diagnostics.map((item) =>
         item.key === 'omega7' || item.key === 'gripper' ? { ...item, status: 'error' } : item,
       ),
@@ -2002,7 +2006,14 @@ describe('AppStation M0 frontend', () => {
     useTelemetryStore.setState((state) => ({
       config: {
         ...state.config,
-        teleop: { ...state.config.teleop, leftConnected: false, rightConnected: false },
+        gripper: {
+          ...state.config.gripper,
+          driver: 'jodell',
+          leftSlaveId: 10,
+          rightSlaveId: 9,
+          strokeMm: 26,
+        },
+        teleop: { ...state.config.teleop, source: 'omega7', leftConnected: false, rightConnected: false },
       },
       // P0：使能入口在 live 遥测未建立时禁用；本用例需先模拟可用链路。
       telemetryLink: { state: 'live', lastFrameReceivedAt: Date.now() },
@@ -2157,7 +2168,7 @@ describe('AppStation M0 frontend', () => {
     expect(defaultConfig.motion.leftProfile.translation.maxSpeed).toBe(4000)
     expect(defaultConfig.motion.leftProfile.rotation.maxSpeed).toBe(6)
     expect(defaultConfig.motion.kinematics.rightPhysicalAxis).toEqual([2, 0, 5, 8, 1, 7])
-    expect(screen.queryByText(/OpenXR/)).not.toBeInTheDocument()
+    expect(document.querySelector('#teleop-pico')).toBeTruthy()
   }, 30000)
 
   it('routes PICO vision controls through backend commands', async () => {
@@ -2307,6 +2318,7 @@ describe('AppStation M0 frontend', () => {
         ...state.config,
         gripper: {
           ...state.config.gripper,
+          strokeMm: 26,
           leftEnabled: false,
           rightEnabled: false,
           targetLeftMm: 7,
@@ -2352,6 +2364,7 @@ describe('AppStation M0 frontend', () => {
         ...state.config,
         gripper: {
           ...state.config.gripper,
+          strokeMm: 26,
           leftEnabled: false,
           rightEnabled: false,
           targetLeftMm: 7,

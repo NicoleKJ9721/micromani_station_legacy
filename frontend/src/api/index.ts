@@ -11,7 +11,6 @@ import type {
   AppConfig,
   CameraTelemetry,
   DatasetApi,
-  DatasetCameraKeyApi,
   DatasetEpisodeApi,
   DatasetEpisodeStatusApi,
   LogEntry,
@@ -24,6 +23,8 @@ import type {
   MotionWorkOriginOffsetConfig,
   ParameterSnapshot,
   ParameterSnapshotScope,
+  PhysicalCameraKey,
+  PicoTeleopStatus,
   RecordQualityAssessment,
   RecordTrainingQuality,
 } from '../types'
@@ -66,9 +67,9 @@ function commandRequiresSafetyClear(path: string, body: unknown): boolean {
   if (/^\/api\/motion\/(manual_axis_move|home_all|(left|right)\/(enable_all|home|positive_limit_reference|return_origin|return_home_reference))$/.test(path)) return true
   if (/^\/api\/gripper\/(left|right)\/command$/.test(path)) {
     const command = body && typeof body === 'object' && 'command' in body ? body.command : undefined
-    return command !== 'stop' && command !== 'disable'
+    return command !== 'stop' && command !== 'disable' && command !== 'clear_error'
   }
-  if (/^\/api\/teleop\/(clutch_toggle|(left|right)\/connect)$/.test(path)) return true
+  if (/^\/api\/teleop\/(clutch_toggle|(left|right)\/connect|pico\/connect)$/.test(path)) return true
   if (/^\/api\/teleop\/(left|right)\/gravity_compensation$/.test(path)) {
     return !(body && typeof body === 'object' && 'enabled' in body && body.enabled === false)
   }
@@ -614,8 +615,22 @@ export const clearMotionOrigin = (side?: ManualControlSide) =>
 export const restorePreviousMotionOrigin = () =>
   postCommand('/motion/origin/restore_previous') as Promise<MotionOriginResponse>
 /** 发送或封装对应的后端命令。 */
-export async function gripperCommand(side: ManualControlSide, command: ManualGripperCommand, targetMm?: number, forceLimitN?: number) {
-  return postCommand(`/gripper/${side}/command`, { side, command, targetMm, forceLimitN })
+export async function gripperCommand(
+  side: ManualControlSide,
+  command: ManualGripperCommand,
+  targetMm?: number,
+  forceLimitN?: number,
+  options?: { forcePct?: number; speedPct?: number; fullCalibration?: boolean },
+) {
+  return postCommand(`/gripper/${side}/command`, {
+    side,
+    command,
+    targetMm,
+    forceLimitN,
+    ...(options?.forcePct !== undefined ? { forcePct: options.forcePct } : {}),
+    ...(options?.speedPct !== undefined ? { speedPct: options.speedPct } : {}),
+    ...(options?.fullCalibration !== undefined ? { fullCalibration: options.fullCalibration } : {}),
+  })
 }
 
 /** 启动对应流程。 */
@@ -668,8 +683,9 @@ export interface RecordEpisodeSaveApi {
   lateFrames?: number
   maxForceLeft?: number
   maxForceRight?: number
-  cameraDrops?: Partial<Record<DatasetCameraKeyApi, number>>
-  cameraMinFps?: Partial<Record<DatasetCameraKeyApi, number>>
+  cameraDrops?: Partial<Record<PhysicalCameraKey, number>>
+  cameraMinFps?: Partial<Record<PhysicalCameraKey, number>>
+  microscopeCaptureFps?: number
   cameraWorkerFallbacks?: string[]
   maxSkewMs?: number
   warnings?: string[]
@@ -890,6 +906,46 @@ export const setTeleopGravityCompensation = (
 /** 发送或封装对应的后端命令。 */
 export const zeroTeleopForceFeedback = (side: ManualControlSide) =>
   postCommand(`/teleop/${side}/zero_force_feedback`)
+
+/** PICO-4 遥操作接口（优先轻量级 XRoboToolkit SDK，兼容 UDP 与 mock）。 */
+export async function fetchPicoTeleopStatus(): Promise<PicoTeleopStatus | null> {
+  if (mockMode) return null
+  const response = await fetch(`${apiBase}/api/teleop/pico/status`)
+  if (!response.ok) throw await commandErrorFromResponse(response, 'PICO-4 状态读取失败')
+  const payload = await response.json() as { data?: PicoTeleopStatus }
+  return payload.data ?? null
+}
+
+export const connectPicoTeleop = (payload?: { side?: 'left' | 'right' | 'both' }) =>
+  postCommand('/teleop/pico/connect', payload ?? {}) as Promise<{ ok: boolean; data?: PicoTeleopStatus }>
+
+export const disconnectPicoTeleop = (payload?: { side?: 'left' | 'right' | 'both' }) =>
+  postCommand('/teleop/pico/disconnect', payload ?? {}) as Promise<{ ok: boolean; data?: PicoTeleopStatus }>
+
+export async function updatePicoTeleopConfig(
+  patch: Record<string, unknown>,
+): Promise<{ ok: boolean; data?: { pico?: Record<string, unknown>; status?: PicoTeleopStatus } }> {
+  if (mockMode) return { ok: true, data: { pico: patch } }
+  const response = await fetch(`${apiBase}/api/teleop/pico/config`, {
+    method: 'PUT',
+    headers: commandHeaders(),
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) throw await commandErrorFromResponse(response, 'PICO-4 配置更新失败')
+  return response.json() as Promise<{ ok: boolean; data?: { pico?: Record<string, unknown>; status?: PicoTeleopStatus } }>
+}
+
+export const setPicoTeleopGear = (presetOrIndex: string | number) =>
+  postCommand(
+    '/teleop/pico/gear',
+    typeof presetOrIndex === 'string' ? { preset: presetOrIndex } : { gearIndex: presetOrIndex },
+  ) as Promise<{ ok: boolean; data?: PicoTeleopStatus }>
+
+export const setPicoTeleopRotationLock = (locked: boolean) =>
+  postCommand('/teleop/pico/rotation_lock', { locked }) as Promise<{ ok: boolean; data?: PicoTeleopStatus }>
+
+export const setPicoTeleopFilter = (method: string, params?: Record<string, unknown>) =>
+  postCommand('/teleop/pico/filter', { method, ...(params ? { params } : {}) }) as Promise<{ ok: boolean; data?: PicoTeleopStatus }>
 
 // 说明当前代码块的功能用途。
 /** 发送或封装对应的后端命令。 */

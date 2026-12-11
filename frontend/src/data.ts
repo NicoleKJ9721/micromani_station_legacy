@@ -6,7 +6,27 @@
  */
 import type { AppConfig, DiagnosticItem, LogChannel } from './types'
 
-export const microscopeFps = 60
+export const microscopeFps = 30
+
+export function microscopeCaptureFps(config?: AppConfig): number {
+  return config?.cameras?.microscopeCaptureFps === 60 ? 60 : 30
+}
+
+export function isPgeaGripper(config?: AppConfig): boolean {
+  return (config?.gripper?.driver ?? 'pgea') === 'pgea'
+}
+
+export function isPicoTeleop(config?: AppConfig): boolean {
+  return (config?.teleop?.source ?? 'pico') === 'pico'
+}
+
+export function gripperStartOpenTargetMm(config?: AppConfig): number {
+  const configured = config?.storage?.recordStartGripperMm
+  if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) return configured
+  const stroke = config?.gripper?.strokeMm
+  if (typeof stroke === 'number' && Number.isFinite(stroke) && stroke > 0) return stroke
+  return 10
+}
 
 export const axisNames = [
   'L-X',
@@ -175,6 +195,24 @@ export const cameraHardwareSpecs = {
     fps: 30,
     lerobotKey: 'observation.images.wrist_right',
   },
+  microscope: {
+    label: '显微相机',
+    model: '4K UHD',
+    device: 'USB 4K Microscope',
+    rawResolution: '3840x2160',
+    previewResolution: '1280x720',
+    fps: 30,
+    lerobotKey: 'observation.images.microscope',
+  },
+  microscope_roi: {
+    label: '显微局部缩放 ROI',
+    model: '4K 1:1 Crop',
+    device: 'Derived from Microscope 4K',
+    rawResolution: '3840x2160',
+    previewResolution: '1024x1024',
+    fps: 30,
+    lerobotKey: 'observation.images.microscope_roi',
+  },
 } as const
 
 export const nano17Spec = {
@@ -189,6 +227,24 @@ export const nano17Spec = {
   rdtHz: 7000,
   fastDaqHz: 200,
 } as const
+
+export const PICO_TELEOP_PRESETS = [
+  { key: 'direct_1to1', shortLabel: '1:1', label: '1:1 (Direct)', scale: 1.0 },
+  { key: 'coarse', shortLabel: '1:6.7', label: '1:6.7 (Coarse)', scale: 0.15 },
+  { key: 'normal', shortLabel: '1:20', label: '1:20 (Normal)', scale: 0.05 },
+  { key: 'fine', shortLabel: '1:100', label: '1:100 (Fine)', scale: 0.01 },
+  { key: 'ultra_fine', shortLabel: '1:500', label: '1:500 (Ultra-Fine)', scale: 0.002 },
+] as const
+
+export const PICO_TELEOP_FILTERS = [
+  { value: 'one_euro', label: 'One-Euro (推荐)' },
+  { value: 'ema', label: 'EMA 一阶低通' },
+  { value: 'butterworth_lowpass', label: 'Butterworth 二阶低通' },
+  { value: 'biquad_notch_lowpass', label: '双二阶陷波 + 低通' },
+  { value: 'moving_average', label: '加权滑动平均' },
+  { value: 'kalman_cv', label: 'Kalman 匀速滤波' },
+  { value: 'none', label: '直通（无滤波）' },
+] as const
 
 export const omega7Spec = {
   translationWorkspace: 'Ø160 mm × 110 mm',
@@ -413,6 +469,11 @@ export const defaultConfig: AppConfig = {
     wristRightIdentity: '',
     microscopeEnabled: false,
     microscopeIdentity: '',
+    microscopeCaptureFps: 30,
+    microscopeSaveSize: '1280x720',
+    microscopeRoiEnabled: true,
+    microscopeRoiSize: [1024, 1024],
+    microscopeRoiCenter: [1920, 1080],
     previewResolution: '640x480',
     globalResolution: '640x480',
     wristLeftResolution: '640x480',
@@ -433,6 +494,12 @@ export const defaultConfig: AppConfig = {
         autoWhiteBalance: true,
       },
       wrist_right: {
+        autoExposure: true,
+        exposure: -6,
+        gain: 0,
+        autoWhiteBalance: true,
+      },
+      microscope: {
         autoExposure: true,
         exposure: -6,
         gain: 0,
@@ -544,22 +611,38 @@ export const defaultConfig: AppConfig = {
     kinematics: structuredClone(defaultKinematics),
   },
   gripper: {
+    driver: 'pgea',
+    model: 'PGEA-2-10-O-S',
     leftPort: 'COM8',
     rightPort: 'COM9',
     baudrate: 115200,
-    leftSlaveId: 10,
-    rightSlaveId: 9,
-    strokeMm: 26,
-    targetLeftMm: 13,
-    targetRightMm: 13,
+    leftSlaveId: 1,
+    rightSlaveId: 1,
+    strokeMm: 10,
+    targetLeftMm: 10,
+    targetRightMm: 10,
     leftEnabled: false,
     rightEnabled: false,
-    commandForceLimitN: 8,
-    commandSpeed: 10,
-    commandTorque: 1,
+    commandForceLimitN: 2,
+    commandSpeed: 50,
+    commandTorque: 20,
+    forcePct: 20,
+    speedPct: 50,
+    derateC: 70,
+    releaseC: 82,
+    hysteresisC: 5,
+    derateForcePct: 20,
+    minForcePct: 20,
+    overheatAction: 'hold',
+    releasePermille: 1000,
+    holdSpeedPct: 20,
+    tempEveryCycles: 5,
+    watchdogSec: 0.2,
+    serialTimeoutSec: 0.1,
     icfTargetProtectionEnabled: true,
     icfTargetMinGapMm: 1.02,
     sampleHz: 30,
+    workerTransport: 'pgea_serial',
     sampleStaleMs: 500,
     sampleEnableOnNegative: true,
     workerCommandTimeoutSec: 2,
@@ -585,6 +668,7 @@ export const defaultConfig: AppConfig = {
   storage: {
     datasetRoot: '~/.appstation/datasets',
     recordFps: 30,
+    recordStartGripperMm: 10,
     recordForce: false,
     videoCrf: 23,
     pushToHub: false,
@@ -607,6 +691,60 @@ export const defaultConfig: AppConfig = {
     cameraSource: 'global',
   },
   teleop: {
+    source: 'pico',
+    pico: {
+      source: 'xrobotoolkit',
+      sdkModule: 'xrobotoolkit_sdk',
+      udpHost: '0.0.0.0',
+      udpPort: 49100,
+      pollHz: 120,
+      loopHz: 50,
+      watchdogMs: 200,
+      mode: 'hybrid',
+      inputFrame: 'openxr',
+      activePreset: 'normal',
+      rotationLocked: false,
+      allowBButtonReturnHome: false,
+      clutch: {
+        mode: 'hold',
+        triggerThreshold: 0.5,
+        releaseThreshold: 0.35,
+        requireForJoystick: true,
+      },
+      joystick: {
+        useRateMode: true,
+        linearSpeedMmS: {
+          direct_1to1: 0.8,
+          coarse: 0.4,
+          normal: 0.2,
+          fine: 0.05,
+          ultra_fine: 0.01,
+        },
+        rotationSpeedDegS: {
+          direct_1to1: 3.0,
+          coarse: 2.0,
+          normal: 1.0,
+          fine: 0.3,
+          ultra_fine: 0.1,
+        },
+      },
+      gripper: {
+        mode: 'analog_trigger',
+        invertTrigger: true,
+        smoothingCutoffHz: 18,
+        pickupEnabled: true,
+        pickupToleranceMm: 0.5,
+      },
+      deadzone: {
+        translationM: 0.0005,
+        rotationRad: 0.005,
+        joystick: 0.06,
+        trigger: 0.01,
+      },
+      filter: {
+        method: 'one_euro',
+      },
+    },
     controlMode: 'incremental_position',
     nativeLoopHz: 100,
     nativeTranslationDeadzoneM: 0.002,
@@ -697,7 +835,7 @@ export const defaultConfig: AppConfig = {
     stabilityMode: 'off',
     tcpFallbackPort: 12345,
     gripperTeleop: {
-      enabled: true,
+      enabled: false,
       loopHz: 100,
       leftGapMinMm: 0.0,
       leftGapMaxMm: 25.0,

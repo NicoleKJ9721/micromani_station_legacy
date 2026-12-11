@@ -27,7 +27,16 @@ from threading import Event, Lock, Thread, current_thread
 from typing import Any, cast
 
 from backend.core.camera_rectification import LensGeometry, lens_geometry
-from backend.core.camera_roles import MICROSCOPE_FPS, MICROSCOPE_SIZE, active_camera_keys, microscope_mode_matches
+from backend.core.camera_roles import (
+    MICROSCOPE_FPS,
+    MICROSCOPE_ROI_KEY,
+    MICROSCOPE_SIZE,
+    active_camera_keys,
+    extract_microscope_roi,
+    microscope_capture_fps,
+    microscope_mode_matches,
+    microscope_roi_geometry,
+)
 from backend.core.schemas import CameraTelemetry, ConnectionState
 
 # CAMERA_CAPTURE_SIZES: dict[str, tuple[int, int]] = {
@@ -85,6 +94,12 @@ CAMERA_TUNING_DEFAULTS: dict[str, dict[str, float | bool]] = {
         "autoWhiteBalance": True,
     },
     "wrist_right": {
+        "autoExposure": True,
+        "exposure": -6.0,
+        "gain": 0.0,
+        "autoWhiteBalance": True,
+    },
+    "microscope": {
         "autoExposure": True,
         "exposure": -6.0,
         "gain": 0.0,
@@ -426,6 +441,16 @@ class _ProcessCameraCapture:
                     self.process.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     pass
+        for stream in (
+            getattr(self.process, "stdin", None),
+            getattr(self.process, "stdout", None),
+            getattr(self.process, "stderr", None),
+        ):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def apply_status(self, status: dict[str, Any]) -> None:
         self.status.update(status)
@@ -560,7 +585,7 @@ class OpenCVCameraDriver:
     def __init__(self, logs: Any | None = None) -> None:
         self._logs = logs
         self._microscope_index = -1
-        self._probe_microscope_identity = ""
+        self._probe_cache_key: tuple[object, ...] | None = None
         self._last_probe = 0.0
         self._cached: CameraProbeResult | None = None
         self._capture_lock = Lock()
@@ -574,7 +599,9 @@ class OpenCVCameraDriver:
         self._latest_jpegs: dict[int, bytes] = {}
         self._jpeg_sources: dict[int, tuple[bytes, Any]] = {}
         self._corrected_previews: dict[str, tuple[LensGeometry, bytes, bytes]] = {}
+        self._resized_previews: dict[tuple[str, int, tuple[int, ...]], tuple[int, bytes]] = {}
         self._latest_sequences: dict[int, int] = {}
+        self._raw_sequences: dict[int, int] = {}
         self._latest_at: dict[int, float] = {}
         self._latest_fps: dict[int, float] = {}
         self._frame_timestamps: dict[int, deque[float]] = {}
@@ -621,11 +648,19 @@ class OpenCVCameraDriver:
     def probe(self, config: dict[str, Any]) -> CameraProbeResult:
         now = time.monotonic()
         roles = active_camera_keys(config)
-        if (self._cached is not None and now - self._last_probe < 5.0
-                and tuple(camera.key for camera in self._cached.cameras) == roles
-                and self._probe_microscope_identity == config["cameras"].get("microscopeIdentity", "")):
+        cams = config.get("cameras", {}) if isinstance(config.get("cameras"), dict) else {}
+        cache_key = (
+            roles,
+            str(cams.get("globalIdentity", "")),
+            str(cams.get("wristLeftIdentity", "")),
+            str(cams.get("wristRightIdentity", "")),
+            str(cams.get("microscopeIdentity", "")),
+            cams.get("fps", 30),
+            microscope_capture_fps(config),
+        )
+        if self._cached is not None and now - self._last_probe < 5.0 and self._probe_cache_key == cache_key:
             return self._cached
-        self._probe_microscope_identity = config["cameras"].get("microscopeIdentity", "")
+        self._probe_cache_key = cache_key
         self._last_probe = now
         try:
             cv2 = import_module("cv2")
@@ -710,33 +745,110 @@ class OpenCVCameraDriver:
         self._corrected_previews[camera] = geometry, jpeg, corrected
         return corrected
 
-    def snapshot(self, config: dict[str, Any], camera: str, *, raw: bool = False) -> bytes:
+    def _encode_derived_preview(
+        self,
+        cv2: Any,
+        config: dict[str, Any],
+        camera: str,
+        index: int,
+        *,
+        raw: bool = False,
+        width: int | None = None,
+    ) -> bytes | None:
+        """按需生成显微 ROI 或指定宽度 `?w=` 缩放预览 JPEG，并按 (camera, width, roi, seq) 缓存。"""
+        is_roi = camera == MICROSCOPE_ROI_KEY
+        target_w = int(width) if width is not None and width > 0 else 0
+        if target_w > 0:
+            target_w = min(max(target_w, 160), 3840)
+        if not is_roi and target_w == 0:
+            return None
+
+        raw_seq = self._raw_sequences.get(index, self._latest_sequences.get(index, -1))
+        roi_key = microscope_roi_geometry(config) if is_roi else ()
+        cache_key = (camera, target_w, roi_key)
+        cached_hit = self._resized_previews.get(cache_key)
+        if cached_hit is not None and cached_hit[0] == raw_seq and raw_seq >= 0:
+            return cached_hit[1]
+
+        frame_lock = self._frame_locks.get(index)
+        bgr = None
+        if frame_lock is not None:
+            with frame_lock:
+                frame = self._latest_frames.get(index)
+                if frame is not None and hasattr(frame, "copy"):
+                    bgr = frame.copy()
+        else:
+            frame = self._latest_frames.get(index)
+            if frame is not None and hasattr(frame, "copy"):
+                bgr = frame.copy()
+        if bgr is None:
+            cached_jpg = self._latest_jpegs.get(index)
+            if cached_jpg is None:
+                return None
+            np = import_module("numpy")
+            bgr = cv2.imdecode(np.frombuffer(cached_jpg, np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None:
+                return None
+
+        if is_roi:
+            bgr = extract_microscope_roi(bgr, config)
+        elif not raw and camera != "microscope":
+            geometry = lens_geometry(config, camera)
+            if geometry is not None:
+                bgr = geometry.rectify(bgr)
+
+        if target_w > 0 and hasattr(bgr, "shape") and bgr.shape[1] > target_w:
+            target_h = max(2, int(round(bgr.shape[0] * target_w / bgr.shape[1])))
+            bgr = cv2.resize(bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+        quality = int(os.environ.get("APPSTATION_JPEG_QUALITY", "78"))
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            return None
+        out = buf.tobytes()
+        if raw_seq >= 0:
+            self._resized_previews[cache_key] = (raw_seq, out)
+        return out
+
+    def snapshot(
+        self,
+        config: dict[str, Any],
+        camera: str,
+        *,
+        raw: bool = False,
+        width: int | None = None,
+    ) -> bytes:
         try:
             cv2 = import_module("cv2")
         except Exception as exc:
             raise RuntimeError(f"OpenCV import failed: {exc}") from exc
 
+        physical_camera = "microscope" if camera == MICROSCOPE_ROI_KEY else camera
         fps_config = float(config["cameras"].get("fps", 30))
         resolved = self._resolved_indices(cv2, config, fps_config)
-        if camera not in resolved:
+        if physical_camera not in resolved:
             raise RuntimeError(f"unknown camera: {camera}")
-        index = resolved[camera]
-        width, height = self._capture_size(config, camera)
+        index = resolved[physical_camera]
+        cap_w, cap_h = self._capture_size(config, physical_camera)
         with self._capture_lock:
-            capture = self._get_capture(cv2, index, width, height, fps_config, camera, config)
+            capture = self._get_capture(cv2, index, cap_w, cap_h, fps_config, physical_camera, config)
             if capture is None:
                 raise RuntimeError(f"{camera} index {index} open failed")
         deadline = time.monotonic() + CAMERA_FRAME_WAIT_SEC
         while time.monotonic() < deadline:
-            cached = self._latest_jpegs.get(index)
-            if cached is not None:
-                return cached if raw else self._preview_jpeg(cv2, config, camera, index, cached)
-            event = self._jpeg_events.get(index)
+            if camera == MICROSCOPE_ROI_KEY or (width is not None and width > 0):
+                derived = self._encode_derived_preview(cv2, config, camera, index, raw=raw, width=width)
+                if derived is not None:
+                    return derived
+            else:
+                cached = self._latest_jpegs.get(index)
+                if cached is not None:
+                    return cached if raw else self._preview_jpeg(cv2, config, camera, index, cached)
+            event = self._frame_events.get(index) if camera == MICROSCOPE_ROI_KEY else self._jpeg_events.get(index)
             if event is None:
                 time.sleep(0.01)
                 continue
             event.wait(timeout=0.05)
-            event.clear()
         raise RuntimeError(f"{camera} index {index} frame read failed")
 
     def snapshot_frame(self, config: dict[str, Any], camera: str) -> Any:
@@ -748,14 +860,15 @@ class OpenCVCameraDriver:
         except Exception as exc:
             raise RuntimeError(f"OpenCV import failed: {exc}") from exc
 
+        physical_camera = "microscope" if camera == MICROSCOPE_ROI_KEY else camera
         fps_config = float(config["cameras"].get("fps", 30))
         resolved = self._resolved_indices(cv2, config, fps_config)
-        if camera not in resolved:
+        if physical_camera not in resolved:
             raise RuntimeError(f"unknown camera: {camera}")
-        index = resolved[camera]
-        width, height = self._capture_size(config, camera)
+        index = resolved[physical_camera]
+        width, height = self._capture_size(config, physical_camera)
         with self._capture_lock:
-            capture = self._get_capture(cv2, index, width, height, fps_config, camera, config)
+            capture = self._get_capture(cv2, index, width, height, fps_config, physical_camera, config)
             if capture is None:
                 raise RuntimeError(f"{camera} index {index} open failed")
         deadline = time.monotonic() + CAMERA_FRAME_WAIT_SEC
@@ -777,16 +890,18 @@ class OpenCVCameraDriver:
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 else:
                     rgb = self._decode_jpeg_to_rgb_frame(cv2, cast(bytes, cached))
-                geometry = lens_geometry(config, camera)
-                if geometry is not None:
-                    rgb = geometry.rectify(rgb)
+                if camera == MICROSCOPE_ROI_KEY:
+                    rgb = extract_microscope_roi(rgb, config)
+                else:
+                    geometry = lens_geometry(config, camera)
+                    if geometry is not None:
+                        rgb = geometry.rectify(rgb)
                 return CameraFrameSnapshot(rgb, float(latest_at or time.monotonic()))
             event = self._frame_events.get(index)
             if event is None:
                 time.sleep(0.01)
                 continue
             event.wait(timeout=0.05)
-            event.clear()
         raise RuntimeError(f"{camera} index {index} frame read failed")
 
     def wait_for_frame(
@@ -795,30 +910,49 @@ class OpenCVCameraDriver:
         camera: str,
         last_sequence: int = -1,
         timeout: float = CAMERA_FRAME_WAIT_SEC,
+        *,
+        width: int | None = None,
     ) -> tuple[int, bytes]:
         try:
             cv2 = import_module("cv2")
         except Exception as exc:
             raise RuntimeError(f"OpenCV import failed: {exc}") from exc
 
+        physical_camera = "microscope" if camera == MICROSCOPE_ROI_KEY else camera
         fps_config = float(config["cameras"].get("fps", 30))
         resolved = self._resolved_indices(cv2, config, fps_config)
-        if camera not in resolved:
+        if physical_camera not in resolved:
             raise RuntimeError(f"unknown camera: {camera}")
-        index = resolved[camera]
-        width, height = self._capture_size(config, camera)
+        index = resolved[physical_camera]
+        cap_w, cap_h = self._capture_size(config, physical_camera)
         with self._capture_lock:
-            capture = self._get_capture(cv2, index, width, height, fps_config, camera, config)
+            capture = self._get_capture(cv2, index, cap_w, cap_h, fps_config, physical_camera, config)
             if capture is None:
                 raise RuntimeError(f"{camera} index {index} open failed")
 
+        want_derived = camera == MICROSCOPE_ROI_KEY or (width is not None and width > 0)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            sequence = self._latest_sequences.get(index, -1)
-            cached = self._latest_jpegs.get(index)
-            if cached is not None and sequence != last_sequence:
-                return sequence, self._preview_jpeg(cv2, config, camera, index, cached)
-            time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))  # 5 ms: a 50 ms poll capped streams near 17 fps
+            sequence = (
+                self._raw_sequences.get(index, self._latest_sequences.get(index, -1))
+                if want_derived
+                else self._latest_sequences.get(index, -1)
+            )
+            if sequence != last_sequence and sequence >= 0:
+                if want_derived:
+                    derived = self._encode_derived_preview(cv2, config, camera, index, width=width)
+                    if derived is not None:
+                        return sequence, derived
+                else:
+                    cached = self._latest_jpegs.get(index)
+                    if cached is not None:
+                        return sequence, self._preview_jpeg(cv2, config, camera, index, cached)
+            time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))
+        if want_derived:
+            sequence = self._raw_sequences.get(index, self._latest_sequences.get(index, -1))
+            derived = self._encode_derived_preview(cv2, config, camera, index, width=width)
+            if derived is not None:
+                return sequence, derived
         cached = self._latest_jpegs.get(index)
         sequence = self._latest_sequences.get(index, -1)
         if cached is not None:
@@ -1328,7 +1462,7 @@ class OpenCVCameraDriver:
         if index < 0:
             return None
         if camera == "microscope":
-            fps = MICROSCOPE_FPS
+            fps = float(microscope_capture_fps(config))
         capture = self._captures.get(index)
         if capture is not None and self._capture_usable(capture, index, (width, height, fps)):
             return capture
@@ -1452,6 +1586,7 @@ class OpenCVCameraDriver:
             if camera == "microscope" and not microscope_mode_matches(
                 candidate.get(cv2.CAP_PROP_FRAME_WIDTH), candidate.get(cv2.CAP_PROP_FRAME_HEIGHT),
                 candidate.get(cv2.CAP_PROP_FPS),
+                expected_fps=fps,
             ):
                 candidate.release()
                 continue
@@ -1690,9 +1825,12 @@ class OpenCVCameraDriver:
                     with frame_lock:
                         self._latest_at[index] = frame_time
                         self._latest_frames[index] = frame
+                        self._raw_sequences[index] = self._raw_sequences.get(index, 0) + 1
                     frame_event.set()
-                    # 下一帧约 33 ms 后才到，先睡一段再开始轮询。
-                    time.sleep(SHM_POLL_AFTER_FRAME_S)
+                    # 按当前相机采集周期动态休眠，避免写死 20 ms 限制 60 fps 或增加 30 fps 抖动。
+                    cap_fps = self._capture_sizes.get(index, (0, 0, 30.0))[2]
+                    post_sleep = min(0.012, 0.45 / max(float(cap_fps), 1.0))
+                    time.sleep(post_sleep)
             finally:
                 if self._reader_threads.get(index) is current_thread():
                     self._reader_threads.pop(index, None)
@@ -1745,7 +1883,7 @@ class OpenCVCameraDriver:
             cwd=os.getcwd(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
             creationflags=creation_flags,
@@ -2008,12 +2146,16 @@ class OpenCVCameraDriver:
         capture = self._captures.pop(index, None)
         self._capture_sizes.pop(index, None)
         self._capture_opened_at.pop(index, None)
-        self._capture_roles.pop(index, None)
+        role = self._capture_roles.pop(index, None)
         self._capture_backend_labels.pop(index, None)
         self._stale_indices.discard(index)
         self._latest_jpegs.pop(index, None)
         self._jpeg_sources.pop(index, None)
         self._latest_sequences.pop(index, None)
+        self._raw_sequences.pop(index, None)
+        if role:
+            for cache_key in [key for key in self._resized_previews if key[0] in {role, MICROSCOPE_ROI_KEY}]:
+                self._resized_previews.pop(cache_key, None)
         self._latest_at.pop(index, None)
         self._latest_fps.pop(index, None)
         self._last_camera_runtime_log_ms.pop(index, None)
@@ -2114,6 +2256,7 @@ class OpenCVCameraDriver:
                         with frame_lock:
                             self._latest_at[index] = now
                             self._latest_frames[index] = frame
+                            self._raw_sequences[index] = self._raw_sequences.get(index, 0) + 1
                         frame_event.set()
                     else:
                         consecutive_failures += 1
@@ -2155,19 +2298,32 @@ class OpenCVCameraDriver:
 
         def encode_loop() -> None:
             last_encoded_at = 0.0
+            last_raw_seq = -1
             while not stop.is_set():
-                if not frame_event.wait(timeout=0.5):
-                    continue
-                frame_event.clear()
+                cur_seq = self._raw_sequences.get(index, 0)
+                if cur_seq == last_raw_seq:
+                    if not frame_event.wait(timeout=0.05):
+                        continue
+                    cur_seq = self._raw_sequences.get(index, 0)
+                    if cur_seq == last_raw_seq:
+                        time.sleep(0.004)
+                        continue
                 now = time.monotonic()
                 if now - last_encoded_at < target_period:
+                    time.sleep(max(0.001, target_period - (now - last_encoded_at)))
                     continue
                 with frame_lock:
                     frame = self._latest_frames.get(index)
+                    last_raw_seq = self._raw_sequences.get(index, cur_seq)
                 if frame is None:
                     continue
                 try:
-                    encoded, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), encode_quality])
+                    # 显微相机原始 4K BGR 保留在 _latest_frames 供录制与 1:1 ROI 裁剪，默认后台预览压缩到 1280 宽降载 CPU。
+                    encode_src = frame
+                    if microscope and hasattr(frame, "shape") and frame.shape[1] > 1280:
+                        target_h = max(2, int(round(frame.shape[0] * 1280 / frame.shape[1])))
+                        encode_src = cv2.resize(frame, (1280, target_h), interpolation=cv2.INTER_AREA)
+                    encoded, buffer = cv2.imencode(".jpg", encode_src, [int(cv2.IMWRITE_JPEG_QUALITY), encode_quality])
                 except Exception:
                     continue
                 if not encoded:

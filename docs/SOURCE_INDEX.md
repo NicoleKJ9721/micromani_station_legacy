@@ -27,6 +27,8 @@
 | [frontend/src/components/record/EpisodeHistoryCard.tsx](../frontend/src/components/record/EpisodeHistoryCard.tsx) | 合并后端历史与本次会话记录，去重后按时间展示近期 episode。 | `RecentEpisode`、`episodeIndex`、`backendStatus`、`EpisodeHistoryCard` |
 | [frontend/src/components/record/HardwareStatusCard.tsx](../frontend/src/components/record/HardwareStatusCard.tsx) | 展示由 hardwareStatus 推导的硬件连接行及遥测新鲜度。 | `dotStyle`、`HardwareStatusCard` |
 | [frontend/src/components/record/KalmanFilterCard.tsx](../frontend/src/components/record/KalmanFilterCard.tsx) | 编辑遥操作 Kalman 与映射相关参数，并同步到配置状态。 | `TeleopConfig`、`NumericTeleopKey`、`KalmanParam`、`formatValue`、`KalmanFilterCard` |
+| [frontend/src/components/record/PicoTeleopQuickCard.tsx](../frontend/src/components/record/PicoTeleopQuickCard.tsx) | 录制侧边栏 PICO-4 遥操作快捷面板（启停、5 档速度、旋转锁定、7 种抗抖滤波）。 | `PicoTeleopQuickCard` |
+| [frontend/src/views/settings/PicoTeleopCard.tsx](../frontend/src/views/settings/PicoTeleopCard.tsx) | 设置页 PICO-4 双手柄 6-DoF 遥操作配置与状态卡（XRoboToolkit SDK / UDP / Mock）。 | `PicoTeleopCard` |
 | [frontend/src/components/record/PreCheckModal.tsx](../frontend/src/components/record/PreCheckModal.tsx) | 执行录制前的逻辑连接、回原点和相机检查，区分阻断条件与提示。 | `StepDef`、`diagnosticReady`、`teleopHandsReady`、`requiredResetSides`、`requiredMotionReturnReady` |
 | [frontend/src/components/record/QualityReportModal.tsx](../frontend/src/components/record/QualityReportModal.tsx) | 展示录制 episode 的质量结果与相关统计。 | `QualityReportModalProps`、`QualityReportModal` |
 | [frontend/src/components/record/RecordTelemetryPanel.tsx](../frontend/src/components/record/RecordTelemetryPanel.tsx) | 显示录制期间各轴位姿和双侧力的数值与比例条。 | `formatAxisValue`、`axisRatio`、`forceRatio`、`forceTone`、`poseStyle` |
@@ -49,7 +51,8 @@
 | [frontend/src/data.ts](../frontend/src/data.ts) | 提供前端默认配置、诊断初值与显示标签；包含操作者侧和硬件侧的转换函数。 | `RobotSide`、`hardwareSideForOperatorSide`、`operatorSideForHardwareSide`、`operatorSideLabel`、`hardwareChannelLabel` |
 | [frontend/src/gripperForce.ts](../frontend/src/gripperForce.ts) | Jodell 夹爪力感知显示逻辑：gOBJ/状态文字、标定是否匹配当前接线、由稳态 gCU 估算夹持力、读数健康度。 | `gripperObjectState`、`matchingCalibration`、`estimateHoldForceN`、`gripperSenseHealth` |
 | [frontend/src/hardwareStatus.ts](../frontend/src/hardwareStatus.ts) | 从当前配置和遥测推导硬件状态行；遥测过期后撤销实时成功状态。 | `HardwareStatusTone`、`HardwareStatusRow`、`telemetryLinkIsLive`、`telemetryLinkLabel`、`configuredHalPort` |
-| [frontend/src/hooks/useLiveCameraSnapshot.ts](../frontend/src/hooks/useLiveCameraSnapshot.ts) | 管理相机预览流 URL 及刷新事件；名称保留 Snapshot，但当前预览使用流接口。 | `CameraRefreshEventDetail`、`useLiveCameraSnapshot`、`refreshCameraStream` |
+| [frontend/src/hooks/useDocumentVisible.ts](../frontend/src/hooks/useDocumentVisible.ts) | 监听页面可见性，后台标签页自动暂停高带宽相机 MJPEG 预览流。 | `useDocumentVisible` |
+| [frontend/src/hooks/useLiveCameraSnapshot.ts](../frontend/src/hooks/useLiveCameraSnapshot.ts) | 管理相机预览流 URL 及刷新事件；支持 `microscope_roi`、可选 `?w=` 缩放和后台暂停。 | `CameraRefreshEventDetail`、`useLiveCameraSnapshot`、`refreshCameraStream` |
 | [frontend/src/manualMotionLimits.ts](../frontend/src/manualMotionLimits.ts) | 把脉冲标定与 HAL 单步上限组合为界面手动步长限制。 | `manualAxisStepLimitFromPulse`、`manualAxisStepLimitPulse` |
 | [frontend/src/manualSpeed.ts](../frontend/src/manualSpeed.ts) | 定义手动粗、中、细速度倍率，并将实际速度限制在配置上限内。 | `manualSpeedScale`、`manualMaxVelocity` |
 | [frontend/src/motionReturnReady.ts](../frontend/src/motionReturnReady.ts) | 根据所需轴的使能反馈判断某侧是否具备返回工作原点条件。 | `MotionSide`、`requiredAxisIndexes`、`motionSideReturnOriginReady` |
@@ -72,6 +75,7 @@
 | [backend/core/gripper_force.py](../backend/core/gripper_force.py) | 夹持力标定：空载电流基线、rFC→N 拟合、N→rFC 反解，以及按 commandForceLimitN 选择下发的 rFC。 | `summarize_baseline`、`fit_force_calibration`、`rfc_for_force_n`、`side_calibration`、`effective_grip_torque` |
 | [backend/core/gripper_protection.py](../backend/core/gripper_protection.py) | 限制夹爪目标开口范围，保留配置要求的最小夹缝。 | `gripper_stroke_mm`、`icf_target_protection_enabled`、`icf_target_min_gap_mm`、`protected_gripper_target_mm`、`protected_gripper_target_mm_from_values` |
 | [backend/core/jodell_modbus.py](../backend/core/jodell_modbus.py) | 钧舵 EPG 夹爪 Modbus RTU 帧编解码（CRC、读状态、写运动命令、gOBJ/gCU 解析），不含串口 I/O。 | `crc16_modbus`、`read_status_request`、`move_request`、`parse_status_response`、`GripperStatus` |
+| [backend/core/pgea_modbus.py](../backend/core/pgea_modbus.py) | 大寰 PGEA-2-10-O-S 电动夹爪 Modbus RTU 帧编解码（0x0100–0x0206 寄存器、CRC、状态/电流/温度解析）。 | `PgeaStatus`、`init_request`、`move_request`、`read_status_request`、`parse_status_response` |
 | [backend/core/logging.py](../backend/core/logging.py) | 生成结构化事件、操作编号与配置哈希；维护内存日志和会话日志文件。 | `now_ms`、`monotonic_ms`、`default_session_id`、`stable_config_hash`、`LogService` |
 | [backend/core/motion_limits.py](../backend/core/motion_limits.py) | 组合机械软限位、工作原点和旋转工作范围，计算各侧实际可用运动区间。 | `AxisLimit`、`WorkOriginMissing`、`side_offset`、`config_limit_to_ui`、`ui_limit_to_config` |
 | [backend/core/operator_view.py](../backend/core/operator_view.py) | 显式转换操作者侧与硬件侧；夹爪主手来源也经此映射，避免直接按名称配对。 | `hardware_side_for_operator_side`、`operator_side_for_hardware_side`、`operator_gripper_source_for_side`、`gripper_source_for_hardware_side` |
@@ -85,6 +89,7 @@
 | [backend/drivers/__init__.py](../backend/drivers/__init__.py) | Python 外设适配器包标识；各设备的探测、采集与资源释放在具体驱动中实现。 | 从文件顶部的参数、配置或入口流程开始 |
 | [backend/drivers/camera_opencv.py](../backend/drivers/camera_opencv.py) | 管理相机身份绑定、OpenCV 采集、编码与最新帧缓存；可使用子进程隔离阻塞驱动。 | `CameraProbeResult`、`CameraFrameSnapshot`、`OpenCVCameraDriver` |
 | [backend/drivers/force_nidaq.py](../backend/drivers/force_nidaq.py) | 管理 NI-DAQ 任务、六维力标定、去皮、滤波与采样窗口；与 HKVL 的 HAL 路径分开。 | `ForceProbeResult`、`NidaqForceDriver` |
+| [backend/drivers/gripper_pgea.py](../backend/drivers/gripper_pgea.py) | PGEA-2-10-O-S 串口驱动（pyserial Modbus RTU、自动重连、初始化、热降额/过温保护、锁存断使能）。 | `PgeaGripperDriver`、`PgeaThermalState` |
 | [backend/drivers/gripper_rs485.py](../backend/drivers/gripper_rs485.py) | 封装 Jodell DLL 的端口选择、读写和开口换算；保留给驱动测试及独立探测脚本。 | `GripperResult`、`Rs485GripperDriver` |
 | [backend/drivers/pico_adb.py](../backend/drivers/pico_adb.py) | 通过 ADB 或参考脚本检查、连接 PICO，并管理视觉串流命令。 | `PicoResult`、`PicoAdbDriver` |
 | [backend/services/__init__.py](../backend/services/__init__.py) | 业务服务包标识；服务实例及相互依赖统一由 app_factory 装配。 | 从文件顶部的参数、配置或入口流程开始 |
@@ -92,7 +97,12 @@
 | [backend/services/dataset_recorder.py](../backend/services/dataset_recorder.py) | 管理录制会话和 episode；按时间戳组帧、排队写入 LeRobot，并提供数据集管理接口。 | `DatasetRecorderService`、`FrameAssembler`、`TimedRingBuffer`、`LeRobotWriterThread` |
 | [backend/services/gripper_backend.py](../backend/services/gripper_backend.py) | 定义夹爪后端协议及原生适配器；转换配置、HAL 状态与夹爪命令载荷。 | `GripperBackend`、`native_teleop_enabled`、`gripper_serial_ports`、`native_gripper_payload`、`hal_response_message` |
 | [backend/services/gripper_raw_samples.py](../backend/services/gripper_raw_samples.py) | 从 HAL 夹爪样本历史按 seq 去重收集真实读数，提供帧对齐、录制前空载放行、episode 统计、接触片段与旁路文件行。 | `parse_sample_history`、`GripperRawCollector`、`idle_start_blocker`、`episode_summary`、`episode_rows`、`contact_events` |
-| [backend/services/gripper_router.py](../backend/services/gripper_router.py) | 把夹爪操作统一路由到 HAL-native 适配器；当前 select 始终返回原生后端。 | `GripperRouter` |
+| [backend/services/gripper_router.py](../backend/services/gripper_router.py) | 把夹爪操作统一路由到 PGEA pyserial（默认）或 HAL-native Jodell 适配器。 | `GripperRouter` |
+| [backend/services/pgea_gripper_service.py](../backend/services/pgea_gripper_service.py) | 双侧 PGEA-2-10-O-S 后台轮询、热保护监控、锁存断使能与命令执行服务。 | `PgeaGripperService` |
+| [backend/services/pico_teleop.py](../backend/services/pico_teleop.py) | 轻量化 PICO-4 双手柄 6-DoF 遥操作桥接服务（XRoboToolkit SDK 优先，兼容 UDP/Mock），经 DDS 驱动传统 HalServer。 | `PicoTeleopService` |
+| [backend/teleop_pico/mapper.py](../backend/teleop_pico/mapper.py) | 纯 Python PICO-4 双臂遥操作映射核心（5 档缩放、OpenXR/Unity/ENU 变换、离合位姿、摇杆微调、旋转锁定）。 | `BimanualTeleopMapper` |
+| [backend/teleop_pico/filters.py](../backend/teleop_pico/filters.py) | 7 种轻量级微操作抗抖滤波器（One-Euro、Deadband+EMA、Kalman、Butterworth、EMA、滑动平均、直通）。 | `create_filter`、`OneEuroFilter` |
+| [backend/teleop_pico/xrobot_poller.py](../backend/teleop_pico/xrobot_poller.py) | 轻量级 XRoboToolkit SDK 惰性轮询适配层（120 Hz），零 ROS 2 / Isaac 依赖。 | `XRobotPoller`、`try_import_xrobot_sdk` |
 | [backend/services/hardware_service.py](../backend/services/hardware_service.py) | 聚合相机、NI-DAQ、夹爪与 PICO 的 Python 驱动实例，并提供硬件状态查询。 | `HardwareService` |
 | [backend/services/pico_network.py](../backend/services/pico_network.py) | 解析 Windows 网卡与路由信息，为 PICO 选择合适的物理网络与网关。 | `PicoNetworkDetectionError`、`IPv4Adapter`、`IPv4Route`、`select_pico_network`、`detect_pico_network` |
 | [backend/services/policy_bridge.py](../backend/services/policy_bridge.py) | 在界面状态和 14 维 LeRobot 状态/动作之间转换，生成限幅后的分侧执行计划。 | `lerobot_state_from_ui`、`build_policy_action_plan` |

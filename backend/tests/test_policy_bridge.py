@@ -130,7 +130,7 @@ def test_build_policy_action_plan_clamps_motion_and_gripper_steps() -> None:
         "Pitch": 0.2,
         "Yaw": -0.05,
     }
-    assert plan["grippers"] == {"leftMm": 14.0, "rightMm": 12.0}
+    assert plan["grippers"] == {"leftMm": 10.0, "rightMm": 10.0}
 
 
 def test_policy_observation_endpoint_returns_lerobot_state(tmp_path, monkeypatch) -> None:

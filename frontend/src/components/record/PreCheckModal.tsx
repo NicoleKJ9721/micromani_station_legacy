@@ -6,7 +6,7 @@
  */
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { hardwareChannelLabel, operatorSideForHardwareSide, operatorSideLabel } from '../../data'
+import { hardwareChannelLabel, isPicoTeleop, microscopeCaptureFps, operatorSideForHardwareSide, operatorSideLabel } from '../../data'
 import { motionDeviceState } from '../../stores/motionCommands'
 import { motionSideReturnOriginReady } from '../../motionReturnReady'
 import { preCheckFrameEqual, preCheckFrameSlice, useFrameField, type PreCheckFrameSlice } from '../../stores/frameSelectors'
@@ -44,9 +44,21 @@ function diagnosticReady(diagnostics: DiagnosticItem[], key: string) {
   return diagnostics.find((item) => item.key === key)?.status === 'ok'
 }
 /** 计算对应的业务值或展示值。 */
-function teleopHandsReady(frame: Pick<PreCheckFrame, 'teleopHands'>, session?: RecordSessionState) {
+function teleopHandsReady(frame: Pick<PreCheckFrame, 'teleopHands' | 'picoTeleop'>, session?: RecordSessionState) {
+  const cfg = useTelemetryStore.getState().config
+  if (isPicoTeleop(cfg)) {
+    const pico = frame.picoTeleop
+    if (!pico) return false
+    return (
+      (pico.running || pico.active)
+      && pico.connected
+      && !pico.watchdogTripped
+      && !pico.estopLatched
+      && !pico.forceLatched
+    )
+  }
   if (session?.participation) {
-    const swap = useTelemetryStore.getState().config.teleop.swapTeleopChannels
+    const swap = cfg.teleop.swapTeleopChannels
     return session.participation.arms.length > 0 && session.participation.arms.every((side) => {
       const source = swap ? side : side === 'left' ? 'right' : 'left'
       return frame.teleopHands.some((hand) => hand.side === source && hand.connected && hand.lastReadOk)
@@ -67,38 +79,47 @@ function requiredMotionReturnReady(frame: Pick<PreCheckFrame, 'motionEnabled' | 
   )
 }
 function cameraWarnings(frame: Pick<PreCheckFrame, 'cameras'>) {
+  const microFps = microscopeCaptureFps(useTelemetryStore.getState().config)
   return frame.cameras
     .map((camera) => {
       const backend = typeof camera.backend === 'string' ? camera.backend.toLowerCase() : ''
       const workerFallback = camera.workerActive === false && backend.includes('fallback')
-      return { camera, workerFallback }
+      const minFps = camera.key === 'microscope' ? 25 * (microFps / 30) : 25
+      return { camera, workerFallback, minFps }
     })
-    .filter(({ camera, workerFallback }) => camera.health === 'ok' && (camera.fps < 25 || workerFallback))
+    .filter(({ camera, workerFallback, minFps }) => camera.health === 'ok' && (camera.fps < minFps || workerFallback))
     .map(({ camera, workerFallback }) => `${camera.label}: ${camera.fps.toFixed(1)} Hz${workerFallback ? ' fallback' : ''}`)
 }
 
 const STEPS: StepDef[] = [
   {
     title: '硬件连接',
-    description: '确认 HAL、WebSocket、相机和参与侧主手就绪；所选夹爪由后端校验。',
+    description: '确认 HAL、WebSocket、相机和参与侧遥操作输入就绪；所选夹爪由后端校验。',
     autoCheck: true,
-    check: (frame, _recordSession, diagnostics, telemetryLink) =>
-      telemetryLink.state === 'live' &&
-      frame.halOk &&
-      frame.wsOk &&
-      frame.cameras.every((camera) => camera.health === 'ok') &&
-      (Boolean(_recordSession.participation) || diagnosticReady(diagnostics, 'omega7')) &&
-      teleopHandsReady(frame, _recordSession) &&
-      (Boolean(_recordSession.participation) || diagnosticReady(diagnostics, 'gripper')),
+    check: (frame, _recordSession, diagnostics, telemetryLink) => {
+      const usePico = isPicoTeleop(useTelemetryStore.getState().config)
+      return (
+        telemetryLink.state === 'live' &&
+        frame.halOk &&
+        frame.wsOk &&
+        frame.cameras.every((camera) => camera.health === 'ok') &&
+        (usePico || Boolean(_recordSession.participation) || diagnosticReady(diagnostics, 'omega7')) &&
+        teleopHandsReady(frame, _recordSession) &&
+        (Boolean(_recordSession.participation) || diagnosticReady(diagnostics, 'gripper'))
+      )
+    },
     reasons: (frame, _recordSession, diagnostics, telemetryLink) => {
+      const usePico = isPicoTeleop(useTelemetryStore.getState().config)
       const items: string[] = []
       if (telemetryLink.state !== 'live') items.push('遥测链路未就绪')
       if (!frame.halOk) items.push('HAL 不可用')
       if (!frame.wsOk) items.push('WebSocket 中断')
       const badCameras = frame.cameras.filter((c) => c.health !== 'ok').map((c) => c.label)
       if (badCameras.length) items.push(`相机异常：${badCameras.join('、')}`)
-      if (!_recordSession.participation && !diagnosticReady(diagnostics, 'omega7')) items.push('Omega.7 诊断未通过')
-      if (!teleopHandsReady(frame, _recordSession)) items.push('参与侧主手未连接或读数未恢复')
+      if (!usePico && !_recordSession.participation && !diagnosticReady(diagnostics, 'omega7')) items.push('Omega.7 诊断未通过')
+      if (!teleopHandsReady(frame, _recordSession)) {
+        items.push(usePico ? 'PICO-4 遥操作未连接、超时或处于安全锁存' : '参与侧主手未连接或读数未恢复')
+      }
       if (!_recordSession.participation && !diagnosticReady(diagnostics, 'gripper')) items.push('夹爪串口诊断未通过')
       return items
     },

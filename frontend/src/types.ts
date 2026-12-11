@@ -56,7 +56,7 @@ export interface DiagnosticItem {
 }
 
 export interface CameraTelemetry {
-  key: DatasetCameraKeyApi
+  key: PhysicalCameraKey
   label: string
   fps: number
   timestampSkewMs: number
@@ -201,9 +201,24 @@ export interface GripperForceCalibration {
 export interface GripperSideStatus {
   ok?: boolean | null
   message?: string
+  driver?: string
+  model?: string
   positionMm?: number | null
   targetMm?: number | null
   lastCommandTs?: number
+  initialized?: boolean
+  initState?: number
+  initStateText?: string
+  gripState?: number
+  gripStateText?: string
+  currentMa?: number | null
+  motorTempC?: number | null
+  thermalState?: 'normal' | 'warning' | 'derated' | 'critical' | string
+  thermalFactor?: number
+  disableLatched?: boolean
+  errorCode?: number
+  forcePct?: number
+  speedPct?: number
   sample?: GripperFeedbackSample | null
   sampleStats?: GripperSampleStats | null
   serial?: {
@@ -214,6 +229,8 @@ export interface GripperSideStatus {
 }
 
 export interface GripperStatus {
+  driver?: 'pgea' | 'jodell' | string
+  pgeaManaged?: boolean
   nativeManaged?: boolean
   running?: boolean
   requestedRunning?: boolean
@@ -223,6 +240,61 @@ export interface GripperStatus {
     left?: GripperSideStatus
     right?: GripperSideStatus
   }
+}
+
+export interface PicoTeleopHandStatus {
+  tracked: boolean
+  clutch: boolean
+  gripperSynced?: boolean
+  trigger: number
+  grip: number
+  stick: [number, number]
+  connected: boolean
+  buttonA?: boolean
+  buttonB?: boolean
+  buttonX?: boolean
+  buttonY?: boolean
+}
+
+export type PicoTeleopPresetKey = 'direct_1to1' | 'coarse' | 'normal' | 'fine' | 'ultra_fine'
+export type PicoTeleopFilterMethod =
+  | 'one_euro'
+  | 'ema'
+  | 'butterworth_lowpass'
+  | 'biquad_notch_lowpass'
+  | 'moving_average'
+  | 'kalman_cv'
+  | 'none'
+
+export interface PicoTeleopStatus {
+  active: boolean
+  running: boolean
+  connected: boolean
+  source: 'xrobotoolkit' | 'udp' | 'mock' | string
+  mode: 'hybrid' | 'pose_clutch' | 'joystick_incremental' | string
+  inputFrame: 'openxr' | 'unity_lhs' | 'ros_enu' | string
+  gearPreset?: PicoTeleopPresetKey | string
+  gearPresetKeys?: string[]
+  gearIndex: number
+  gearName: string
+  gearScale: number
+  rotationLocked: boolean
+  filterType: string
+  filterEnabled: boolean
+  estopLatched: boolean
+  forceLatched: boolean
+  watchdogTripped: boolean
+  frameAgeMs: number | null
+  loopHz: number
+  framesReceived: number
+  commandsSent: number
+  error: string
+  sdkAvailable?: boolean
+  left?: PicoTeleopHandStatus
+  right?: PicoTeleopHandStatus
+  gripperSynced?: { left: boolean; right: boolean }
+  gearPresetNames?: string[]
+  filterTypes?: string[]
 }
 
 export interface TelemetryFrame {
@@ -237,6 +309,7 @@ export interface TelemetryFrame {
   forceRight: number[]
   forceStatus?: ForceStatus
   gripperStatus?: GripperStatus
+  picoTeleop?: PicoTeleopStatus
   dangerIndex: number
   recording: boolean
   episodeCount: number
@@ -380,11 +453,16 @@ export interface MotionRelativeSoftLimitsConfig {
 export type ManualControlSide = 'left' | 'right'
 export type ManualControlAxis = 'X' | 'Y' | 'Z' | 'Roll' | 'Pitch' | 'Yaw'
 export type ManualSpeedMode = 'fine' | 'medium' | 'coarse'
-export type ManualGripperCommand = 'enable' | 'disable' | 'open' | 'close' | 'home' | 'target' | 'stop'
-export type PicoVisionCameraSource = CameraTelemetry['key']
+export type ManualGripperCommand = 'enable' | 'disable' | 'open' | 'close' | 'home' | 'target' | 'stop' | 'initialize' | 'clear_error'
+export type PicoVisionCameraSource = DatasetCameraKeyApi
 export type PicoVisionRotation = 'none' | 'cw90' | 'ccw90' | '180'
 export type Omega7StabilityMode = 'track' | 'hold' | 'off'
 export type TeleopControlMode = 'velocity_admittance' | 'incremental_position'
+export type TeleopSourceKind = 'pico' | 'omega7'
+export type PicoTeleopTransportSource = 'xrobotoolkit' | 'udp' | 'mock'
+export type PicoTeleopMode = 'hybrid' | 'pose_clutch' | 'joystick_incremental'
+export type PicoTeleopInputFrame = 'openxr' | 'unity_lhs' | 'ros_enu'
+export type GripperDriverKind = 'pgea' | 'jodell'
 
 export type RecorderPhase = 'idle' | 'starting' | 'recording' | 'interrupted' | 'reviewing' | 'resetting' | 'saving' | 'discarding' | 'finishing'
 
@@ -438,7 +516,8 @@ export interface RecordQualityReport extends EpisodeRecord {
   warnings: string[]
   passed: boolean
   maxSkewMs?: number
-  cameraMinFps?: Partial<Record<DatasetCameraKeyApi, number>>
+  cameraMinFps?: Partial<Record<PhysicalCameraKey, number>>
+  microscopeCaptureFps?: number
   cameraWorkerFallbacks?: string[]
   trainingQuality?: RecordTrainingQuality
   qualityAssessment?: RecordQualityAssessment
@@ -480,7 +559,8 @@ export interface RecordSessionState {
 }
 
 export type DatasetEpisodeStatusApi = 'valid' | 'review' | 'invalid'
-export type DatasetCameraKeyApi = 'global' | 'wrist_left' | 'wrist_right' | 'microscope'
+export type PhysicalCameraKey = 'global' | 'wrist_left' | 'wrist_right' | 'microscope'
+export type DatasetCameraKeyApi = PhysicalCameraKey | 'microscope_roi'
 
 export interface DatasetFeatureApi {
   dtype?: string
@@ -495,6 +575,9 @@ export interface DatasetCameraResolutionApi {
   capture?: string
   preview?: string
   saved?: string
+  roiCenterPx?: [number, number]
+  roiSizePx?: [number, number]
+  roiOriginPx?: [number, number]
 }
 
 export interface DatasetEpisodeSampleApi {
@@ -650,13 +733,20 @@ export interface AppConfig {
     wristRightIdentity?: string
     microscopeEnabled?: boolean
     microscopeIdentity?: string
+    microscopeCaptureFps?: number
+    microscopeSaveSize?: string
+    microscopeRoiEnabled?: boolean
+    microscopeRoiSize?: [number, number]
+    microscopeRoiCenter?: [number, number]
     previewResolution: string
     globalResolution?: string
     wristLeftResolution?: string
     wristRightResolution?: string
     fps: number
     tuningDefaultsVersion?: string
-    tuning: Record<Exclude<DatasetCameraKeyApi, 'microscope'>, CameraTuningProfile>
+    tuning: Record<Exclude<PhysicalCameraKey, 'microscope'>, CameraTuningProfile> & {
+      microscope?: CameraTuningProfile
+    }
   }
   force: {
     source: 'nidaq' | 'hkvl_serial'
@@ -716,6 +806,8 @@ export interface AppConfig {
     kinematics: MotionKinematicsConfig
   }
   gripper: {
+    driver?: GripperDriverKind
+    model?: string
     leftPort: string
     rightPort: string
     baudrate: number
@@ -729,6 +821,19 @@ export interface AppConfig {
     commandForceLimitN: number
     commandSpeed: number
     commandTorque: number
+    forcePct?: number
+    speedPct?: number
+    derateC?: number
+    releaseC?: number
+    hysteresisC?: number
+    derateForcePct?: number
+    minForcePct?: number
+    overheatAction?: 'hold' | 'release' | string
+    releasePermille?: number
+    holdSpeedPct?: number
+    tempEveryCycles?: number
+    watchdogSec?: number
+    serialTimeoutSec?: number
     icfTargetProtectionEnabled: boolean
     icfTargetMinGapMm: number
     sampleHz: number
@@ -736,8 +841,8 @@ export interface AppConfig {
     sampleEnableOnNegative: boolean
     workerCommandTimeoutSec: number
     forceFeedbackAvailable: boolean
-    /** worker 访问夹爪的方式；modbus 需现场验收后启用。 */
-    workerTransport?: 'dll' | 'modbus'
+    /** worker 访问夹爪的方式；pgea_serial 用于 PGEA Python 串口服务，dll/modbus 用于旧 Jodell。 */
+    workerTransport?: 'pgea_serial' | 'dll' | 'modbus'
     forceCalibration?: {
       applyCommandForceLimit: boolean
       left: GripperForceCalibration | null
@@ -765,6 +870,7 @@ export interface AppConfig {
   storage: {
     datasetRoot: string
     recordFps: number
+    recordStartGripperMm?: number
     recordForce: boolean
     videoCrf: number
     pushToHub: boolean
@@ -787,6 +893,51 @@ export interface AppConfig {
     cameraSource: PicoVisionCameraSource
   }
   teleop: {
+    source?: TeleopSourceKind
+    pico?: {
+      source: PicoTeleopTransportSource
+      sdkModule: string
+      udpHost: string
+      udpPort: number
+      pollHz: number
+      loopHz: number
+      watchdogMs: number
+      mode: PicoTeleopMode
+      inputFrame: PicoTeleopInputFrame
+      activePreset: PicoTeleopPresetKey | string
+      rotationLocked: boolean
+      allowBButtonReturnHome: boolean
+      clutch: {
+        mode: 'hold' | 'toggle'
+        triggerThreshold: number
+        releaseThreshold: number
+        requireForJoystick?: boolean
+      }
+      joystick?: {
+        useRateMode: boolean
+        linearSpeedMmS?: Record<string, number>
+        rotationSpeedDegS?: Record<string, number>
+      }
+      gripper: {
+        mode: 'analog_trigger' | 'incremental'
+        invertTrigger: boolean
+        smoothingCutoffHz: number
+        pickupEnabled?: boolean
+        pickupToleranceMm?: number
+      }
+      deadzone: {
+        translationM: number
+        rotationRad: number
+        joystick: number
+        trigger: number
+      }
+      filter: {
+        method: PicoTeleopFilterMethod | string
+        [key: string]: unknown
+      }
+      axisSign?: Record<'left' | 'right', Record<string, number>>
+      axisScaleMultiplier?: Record<'left' | 'right', Record<string, number>>
+    }
     controlMode: TeleopControlMode
     nativeLoopHz: number
     nativeTranslationDeadzoneM: number

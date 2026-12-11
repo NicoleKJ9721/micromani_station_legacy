@@ -24,6 +24,7 @@ from backend.core.config import SettingsService, reanchor_motion_soft_limits_to_
 from backend.core.force_config import hkvl_tare_sample_count
 from backend.core.gripper_force import effective_grip_torque
 from backend.core.jodell_modbus import GOBJ_MOVING
+from backend.core.pgea_modbus import GripState
 from backend.core.gripper_protection import (
     icf_target_min_gap_mm,
     icf_target_protection_enabled,
@@ -57,8 +58,8 @@ AXIS_ORDER = ["X", "Y", "Z", "Roll", "Pitch", "Yaw"]
 AXIS_LABELS = ["X", "Y", "Z", "Roll", "Pitch", "Yaw"]
 # 与 LTDMCDriver.cpp 的回工作原点免移动范围一致，避免 HAL 已到位而后端永远拒绝确认。
 WORK_ORIGIN_SETTLED_PULSE_TOLERANCE = 100.0
-# 会让夹爪手指移动的命令；stop/disable 不计入。
-GRIPPER_MOTION_COMMANDS = {"open", "close", "home", "target", "enable"}
+# 会让夹爪手指移动的命令；stop/disable/clear_error 不计入。PGEA 的 enable 不再移动手指。
+GRIPPER_MOTION_COMMANDS = {"open", "close", "home", "target", "enable", "initialize"}
 MANUAL_AXIS_STEP_LIMIT_PULSE = 100000.0
 MANUAL_TRANSLATION_STEP_LIMIT_UM = 5000.0
 MANUAL_ROTATION_STEP_LIMIT_DEG = 2.0
@@ -92,6 +93,13 @@ def _gripper_stopped(detail: object, boundary: int, now: int) -> bool | None:
     sample = detail.get("sample")
     if not isinstance(sample, dict) or detail.get("positionOk") is False:
         return None
+    if sample.get("protocol") == "pgea" or sample.get("transport") == "pgea_serial":
+        if detail.get("positionOk") is not True or sample.get("statusValid") is not True or sample.get("fault", 0):
+            return None
+        gobj = sample.get("gOBJ")
+        if type(gobj) is not int:
+            return None
+        return gobj != int(GripState.MOVING)
     gobj = sample.get("gOBJ")
     if type(gobj) is not int or gobj not in range(4):
         return None
@@ -132,6 +140,7 @@ class CommandService:
         hardware: HardwareService | None = None,
         origin_mutation_locked: Callable[[], bool] | None = None,
         teleop: Any | None = None,
+        pico_teleop: Any | None = None,
         gripper_router: Any | None = None,
         safety: MotionSafetyGate | None = None,
     ) -> None:
@@ -142,6 +151,7 @@ class CommandService:
         self.logs = logs
         self.hardware = hardware
         self.teleop = teleop
+        self.pico_teleop = pico_teleop
         self.gripper_router = gripper_router
         if self.gripper_router is None:
             self.gripper_router = GripperRouter(native=NativeGripperAdapter(hal, teleop))
@@ -172,7 +182,12 @@ class CommandService:
             if self.gripper_motion_inflight() or time.monotonic() >= deadline:
                 return False
             try:
-                status = (await self.hal.command("teleop.native.status", {})).get("response", {})
+                config = await self._get_config_async()
+                if self.gripper_router is not None and hasattr(self.gripper_router, "is_pgea") and self.gripper_router.is_pgea(config):
+                    router_status = await self.gripper_router.status(config)
+                    status = {"grippers": router_status.get("sides", {})} if isinstance(router_status, dict) else {}
+                else:
+                    status = (await self.hal.command("teleop.native.status", {})).get("response", {})
             except (RuntimeError, TimeoutError):
                 status = {}
             if time.monotonic() >= deadline or self.gripper_motion_inflight():
@@ -303,6 +318,19 @@ class CommandService:
 
     async def emergency_stop(self) -> dict[str, object]:
         self.safety.interrupt(emergency=True)
+        # 同步通知 PICO-4 遥操作立即锁存急停并释放离合（零 await 延迟，不抢占硬件急停 DDS 首包）。
+        if self.pico_teleop is not None:
+            try:
+                self.pico_teleop.set_estop_latched(True)
+            except Exception as exc:
+                self.logs.error("[SAFETY]", f"PICO teleop emergency stop latch failed: {exc}")
+        # 同步通知 PGEA 夹爪循环进入急停保护性保持（运动中规划停止、夹持中最小力原地保持）。
+        pgea_service = getattr(self.gripper_router, "pgea_service", None)
+        if pgea_service is not None:
+            try:
+                pgea_service.set_estop_latched(True)
+            except Exception as exc:
+                self.logs.error("[SAFETY]", f"PGEA emergency stop latch failed: {exc}")
         # 先更新本地遥测状态，再请求 HAL 急停，让 UI 能立即进入安全态。
         try:
             self.telemetry.emergency_stop()
@@ -310,6 +338,11 @@ class CommandService:
             # 显示状态更新异常不能阻断真正的硬件急停。
             self.logs.error("[SAFETY]", f"local emergency stop projection failed: {exc}")
         result = await self.hal.command("motion.emergency_stop")
+        if self.pico_teleop is not None and self.pico_teleop.control_active():
+            try:
+                await self.pico_teleop.stop(force=True)
+            except Exception as exc:
+                self.logs.error("[SAFETY]", f"PICO teleop stop after estop failed: {exc}")
         self.logs.error("[SAFETY]", "hardware emergency stop requested")
         return result
 
@@ -1059,6 +1092,17 @@ class CommandService:
         if readiness_check is not None:
             readiness_check()
         self.safety.acknowledge(safety_token)
+        pgea_service = getattr(self.gripper_router, "pgea_service", None)
+        if pgea_service is not None:
+            try:
+                pgea_service.set_estop_latched(False)
+            except Exception as exc:
+                self.logs.error("[SAFETY]", f"PGEA estop release failed: {exc}")
+        if self.pico_teleop is not None:
+            try:
+                self.pico_teleop.set_estop_latched(False)
+            except Exception as exc:
+                self.logs.error("[SAFETY]", f"PICO teleop estop release failed: {exc}")
         self.telemetry.acknowledge_safety()
         self.logs.info("[SAFETY]", "safety state acknowledged; servos remain disabled")
         return {
@@ -1237,10 +1281,19 @@ class CommandService:
     async def gripper_command(self, request: GripperCommandRequest) -> dict[str, object]:
         safety_token = self.safety.capture(request.side)
         config = await self._get_config_async()
-        if request.command not in {"stop", "disable"}:
+        if request.command not in {"stop", "disable", "clear_error"}:
             self.safety.check(safety_token)
-        if self.hardware is not None and self._real_hardware_mode(config):
-            if request.command not in GRIPPER_MOTION_COMMANDS:
+        is_pgea = bool(
+            self.gripper_router is not None
+            and hasattr(self.gripper_router, "is_pgea")
+            and self.gripper_router.is_pgea(config)
+        )
+        if self.hardware is not None and (self._real_hardware_mode(config) or is_pgea):
+            is_motion = (
+                request.command in {"open", "close", "home", "target", "initialize"}
+                or (request.command == "enable" and not is_pgea)
+            )
+            if not is_motion:
                 return await self._dispatch_real_gripper_command(config, request)
             with self.safety.operation(request.side):
                 self._gripper_motion_inflight += 1
@@ -1275,16 +1328,28 @@ class CommandService:
     ) -> dict[str, object]:
         if self.gripper_router is None:
             raise RuntimeError("gripper router is not available")
+        is_pgea = bool(hasattr(self.gripper_router, "is_pgea") and self.gripper_router.is_pgea(config))
         gripper_backend = self.gripper_router.backend_name(config)
         target = self._gripper_command_target(config, request)
-        if target is None and request.command == "enable":
+        if target is None and request.command == "enable" and not is_pgea:
             target_key = "targetLeftMm" if request.side == "left" else "targetRightMm"
             target = protected_gripper_target_mm(
                 config,
                 float(config.get("gripper", {}).get(target_key, 0.0)),
             )
         try:
-            result = await self.gripper_router.command(config, request.side, request.command, target)
+            if is_pgea:
+                result = await self.gripper_router.command(
+                    config,
+                    request.side,
+                    request.command,
+                    target,
+                    force_pct=request.forcePct,
+                    speed_pct=request.speedPct,
+                    full_calibration=request.fullCalibration,
+                )
+            else:
+                result = await self.gripper_router.command(config, request.side, request.command, target)
         except Exception as exc:
             self._log_gripper_command(
                 config,
@@ -1308,8 +1373,10 @@ class CommandService:
             )
             self.logs.error("[GRIPPER]", result.message)
             raise RuntimeError(result.message)
-        if request.command in {"open", "close", "home", "target"}:
+        if not is_pgea and request.command in {"open", "close", "home", "target"}:
             config.setdefault("gripper", {})[f"{request.side}Enabled"] = True
+        if target is not None and not self._real_hardware_mode(config):
+            self.telemetry.apply_gripper(request.side, "target", target, config)
         await self._save_gripper_command_state_async(config, request, target)
         self._log_gripper_command(
             config,
@@ -1322,7 +1389,8 @@ class CommandService:
         side_label = "left gripper" if request.side == "left" else "right gripper"
         self.logs.info("[GRIPPER]", f"{side_label} {request.command}: {result.message}")
         response: dict[str, object] = {"message": result.message}
-        response["nativeManaged"] = True
+        response["nativeManaged"] = not is_pgea
+        response["pgeaManaged"] = is_pgea
         hal_result = result.details.get("hal") if isinstance(result.details, dict) else None
         if isinstance(hal_result, dict):
             response["hal"] = hal_result
@@ -1477,7 +1545,7 @@ class CommandService:
         )
 
     def _gripper_command_target(self, config: dict[str, Any], request: GripperCommandRequest) -> float | None:
-        stroke = float(config["gripper"].get("strokeMm", 26))
+        stroke = float(config["gripper"].get("strokeMm", 10.0))
         if request.command == "open":
             return stroke
         if request.command == "close":
@@ -1529,7 +1597,7 @@ class CommandService:
         self.settings.save_config(config, emit_log=False)
 
     def _validate_gripper_command_enabled(self, config: dict[str, Any], request: GripperCommandRequest) -> None:
-        if request.command in {"enable", "disable", "stop"}:
+        if request.command in {"enable", "disable", "stop", "clear_error"}:
             return
         enabled_key = f"{request.side}Enabled"
         if not bool(config.get("gripper", {}).get(enabled_key, False)):

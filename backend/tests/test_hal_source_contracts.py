@@ -2733,6 +2733,8 @@ def test_gripper_structured_sampling_contract() -> None:
     from backend.services.gripper_backend import hal_gripper_sampling_fields, native_gripper_payload
 
     config = default_config()
+    assert hal_gripper_sampling_fields(config) == {"gripperWorkerTransport": "pgea_serial", "gripperSampleIntervalMs": 33.333}
+    config["gripper"].update(driver="jodell", workerTransport="dll")
     assert hal_gripper_sampling_fields(config) == {"gripperWorkerTransport": "dll", "gripperSampleIntervalMs": 33.333}
     config["gripper"].update(workerTransport="modbus", sampleHz=100)
     assert native_gripper_payload(config, "left", 10.0)["gripperWorkerTransport"] == "modbus"

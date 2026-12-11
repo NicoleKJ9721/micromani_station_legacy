@@ -3,7 +3,7 @@
 # 先看：GripperRouter。
 # 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
 
-"""Route gripper commands through the HAL-native backend."""
+"""Route gripper commands to PGEA Python service or legacy HAL-native backend."""
 
 from __future__ import annotations
 
@@ -13,21 +13,30 @@ from backend.drivers.gripper_rs485 import GripperResult
 from backend.services.gripper_backend import (
     GripperBackend,
     NativeGripperAdapter,
+    PgeaGripperAdapter,
+    gripper_driver_kind,
 )
 
 
 class GripperRouter:
-    """Routes gripper reads and commands to HAL-native."""
+    """按配置将夹爪读写路由到 PGEA-2-10-O-S（Python RS485）或旧版 HAL-native（Jodell）。"""
 
     def __init__(
         self,
         *,
         native: NativeGripperAdapter,
+        pgea: PgeaGripperAdapter | None = None,
     ) -> None:
         self._native = native
+        self._pgea = pgea
+
+    @property
+    def pgea_service(self) -> Any | None:
+        return self._pgea.service if self._pgea is not None else None
 
     def select(self, config: dict[str, Any]) -> GripperBackend:
-        _ = config
+        if self._pgea is not None and gripper_driver_kind(config) == "pgea":
+            return self._pgea
         return self._native
 
     def backend_name(self, config: dict[str, Any]) -> str:
@@ -35,6 +44,9 @@ class GripperRouter:
 
     def is_native(self, config: dict[str, Any]) -> bool:
         return self.select(config) is self._native
+
+    def is_pgea(self, config: dict[str, Any]) -> bool:
+        return self._pgea is not None and self.select(config) is self._pgea
 
     async def status(self, config: dict[str, Any]) -> dict[str, Any]:
         return await self.select(config).status(config)
@@ -51,8 +63,27 @@ class GripperRouter:
         side: str,
         command: str,
         target_mm: float | None,
+        *,
+        force_pct: int | None = None,
+        speed_pct: int | None = None,
+        full_calibration: bool = False,
+        allow_during_teleop: bool = False,
     ) -> GripperResult:
-        return await self.select(config).command(config, side, command, target_mm)
+        backend = self.select(config)
+        if isinstance(backend, PgeaGripperAdapter):
+            return await backend.command(
+                config,
+                side,
+                command,
+                target_mm,
+                force_pct=force_pct,
+                speed_pct=speed_pct,
+                full_calibration=full_calibration,
+                allow_during_teleop=allow_during_teleop,
+            )
+        return await backend.command(config, side, command, target_mm)
 
     async def stop(self) -> None:
-        return None
+        if self._pgea is not None:
+            await self._pgea.stop()
+        await self._native.stop()

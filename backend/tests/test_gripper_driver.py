@@ -21,7 +21,7 @@ def test_jodell_gripper_target_position_mapping() -> None:
 
 def test_gripper_close_respects_icf_min_gap_protection(monkeypatch: MonkeyPatch) -> None:
     config = default_config()
-    config["gripper"]["leftEnabled"] = True
+    config["gripper"].update(driver="jodell", strokeMm=26.0, leftSlaveId=10, rightSlaveId=9, leftEnabled=True)
     driver = Rs485GripperDriver()
 
     class FakeDll:
@@ -53,10 +53,13 @@ def test_gripper_close_respects_icf_min_gap_protection(monkeypatch: MonkeyPatch)
 def test_jodell_gripper_default_config_matches_reference_project() -> None:
     config = default_config()
 
+    assert config["gripper"]["model"] == "PGEA-2-10-O-S"
+    assert config["gripper"]["driver"] == "pgea"
+    assert config["gripper"]["strokeMm"] == 10.0
     assert config["gripper"]["leftPort"] == "COM8"
     assert config["gripper"]["rightPort"] == "COM9"
-    assert config["gripper"]["leftSlaveId"] == 10
-    assert config["gripper"]["rightSlaveId"] == 9
+    assert config["gripper"]["leftSlaveId"] == 1
+    assert config["gripper"]["rightSlaveId"] == 1
     assert config["gripper"]["commandSpeed"] == 10
     assert config["gripper"]["commandTorque"] == 1
     assert config["gripper"]["sampleHz"] == 30
@@ -214,6 +217,7 @@ def test_gripper_position_does_not_auto_enable_disabled_side(monkeypatch: Monkey
 
 def test_gripper_position_may_auto_enable_enabled_side_on_negative_read(monkeypatch: MonkeyPatch) -> None:
     config = default_config()
+    config["gripper"].update(driver="jodell", strokeMm=26.0, leftSlaveId=10, rightSlaveId=9)
     config["gripper"]["rightEnabled"] = True
     config["gripper"]["sampleEnableOnNegative"] = True
     driver = Rs485GripperDriver()

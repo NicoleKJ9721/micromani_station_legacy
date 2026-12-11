@@ -779,6 +779,9 @@ def _app_for_stationary_check(tmp_path, monkeypatch):
 
     monkeypatch.setenv("APPSTATION_HAL_MODE", "test")
     app = create_app(tmp_path)
+    cfg = app.state.settings.get_config()
+    cfg["gripper"].update(driver="jodell", strokeMm=26.0)
+    app.state.settings.save_config(cfg, emit_log=False)
     app.state.telemetry.hardware = None
     return app
 

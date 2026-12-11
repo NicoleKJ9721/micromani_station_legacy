@@ -36,6 +36,8 @@ const cameraSourceOptions = [
   { value: 'global', label: '全局相机' },
   { value: 'wrist_left', label: '左腕相机' },
   { value: 'wrist_right', label: '右腕相机' },
+  { value: 'microscope', label: '显微全局 (4K)' },
+  { value: 'microscope_roi', label: '显微局部缩放 ROI' },
 ]
 
 export function PicoVisionCard({

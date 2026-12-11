@@ -1,0 +1,178 @@
+{
+  "_note": "PICO-4 + Dual PICO-Ultra Controller Bimanual Micro-Nano Teleoperation Mapping & Tremor Suppression Config.",
+  "mode": "hybrid",
+  "publish_rate_hz": 90.0,
+  "input_frame": "openxr",
+  "frame_mapping": {
+    "openxr": {
+      "translation_matrix": [
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0]
+      ],
+      "rotation_matrix": [
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0]
+      ]
+    },
+    "unity_lhs": {
+      "translation_matrix": [
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0]
+      ],
+      "rotation_matrix": [
+        [0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0]
+      ]
+    },
+    "ros_enu": {
+      "translation_matrix": [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0]
+      ],
+      "rotation_matrix": [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0]
+      ]
+    }
+  },
+  "scales": {
+    "active_preset": "normal",
+    "preset_order": ["direct_1to1", "coarse", "normal", "fine", "ultra_fine"],
+    "presets": {
+      "direct_1to1": {
+        "label": "1:1 (Direct)",
+        "ratio_text": "1:1",
+        "translation_scale": 1.0,
+        "rotation_scale": 1.0,
+        "rz_scale": 1.0,
+        "joystick_linear_step_m": 0.0020,
+        "joystick_rotation_step_rad": 0.040
+      },
+      "coarse": {
+        "label": "1:6.7 (Coarse)",
+        "ratio_text": "1:6.7",
+        "translation_scale": 0.15,
+        "rotation_scale": 0.50,
+        "rz_scale": 0.25,
+        "joystick_linear_step_m": 0.0010,
+        "joystick_rotation_step_rad": 0.025
+      },
+      "normal": {
+        "label": "1:20 (Normal)",
+        "ratio_text": "1:20",
+        "translation_scale": 0.05,
+        "rotation_scale": 0.25,
+        "rz_scale": 0.12,
+        "joystick_linear_step_m": 0.0003,
+        "joystick_rotation_step_rad": 0.010
+      },
+      "fine": {
+        "label": "1:100 (Fine)",
+        "ratio_text": "1:100",
+        "translation_scale": 0.01,
+        "rotation_scale": 0.10,
+        "rz_scale": 0.05,
+        "joystick_linear_step_m": 0.00008,
+        "joystick_rotation_step_rad": 0.003
+      },
+      "ultra_fine": {
+        "label": "1:500 (Ultra-Fine)",
+        "ratio_text": "1:500",
+        "translation_scale": 0.002,
+        "rotation_scale": 0.04,
+        "rz_scale": 0.02,
+        "joystick_linear_step_m": 0.00002,
+        "joystick_rotation_step_rad": 0.001
+      }
+    },
+    "axis_sign": {
+      "left":  {"x": 1.0, "y":  1.0, "z": -1.0, "rx": -1.0, "rz":  1.0, "ry": -1.0},
+      "right": {"x": 1.0, "y": -1.0, "z": -1.0, "rx": -1.0, "rz": -1.0, "ry":  1.0}
+    },
+    "axis_scale_multiplier": {
+      "left":  {"x": 1.0, "y": 1.0, "z": 1.0, "rx": 1.0, "rz": 1.0, "ry": 1.0},
+      "right": {"x": 1.0, "y": 1.0, "z": 1.0, "rx": 1.0, "rz": 1.0, "ry": 1.0}
+    },
+    "axis_enabled": {
+      "left":  {"x": true, "y": true, "z": true, "rx": true, "rz": true, "ry": true, "gripper": true},
+      "right": {"x": true, "y": true, "z": true, "rx": true, "rz": true, "ry": true, "gripper": true}
+    },
+    "rotation_locked": false
+  },
+  "clutch": {
+    "mode": "hold",
+    "trigger_threshold": 0.50,
+    "release_threshold": 0.35,
+    "sync_from_joint_state": true
+  },
+  "gripper": {
+    "mode": "analog_trigger",
+    "invert_trigger": true,
+    "incremental_step_m": 0.00025,
+    "smoothing_cutoff_hz": 18.0
+  },
+  "deadzone": {
+    "translation_m": 0.0005,
+    "rotation_rad": 0.005,
+    "joystick": 0.06,
+    "trigger": 0.01
+  },
+  "filter": {
+    "method": "one_euro",
+    "ema": {
+      "cutoff_hz": 2.5,
+      "alpha": null
+    },
+    "one_euro": {
+      "min_cutoff_hz": 2.2,
+      "beta": 18.0,
+      "d_cutoff_hz": 4.0,
+      "rotation_min_cutoff_hz": 2.5,
+      "rotation_beta": 6.0
+    },
+    "butterworth_lowpass": {
+      "cutoff_hz": 3.0
+    },
+    "biquad_notch_lowpass": {
+      "lowpass_cutoff_hz": 3.5,
+      "notch_freq_hz": 10.0,
+      "notch_q": 2.0
+    },
+    "moving_average": {
+      "window_size": 7,
+      "weighted": true
+    },
+    "kalman_cv": {
+      "process_noise": 0.02,
+      "measurement_noise": 0.002
+    }
+  },
+  "safety": {
+    "max_input_jump_m": 0.15,
+    "max_input_jump_rad": 0.80,
+    "enable_slew_rate_limiter": true,
+    "enable_acceleration_limiter": true,
+    "max_linear_vel_m_s": 0.030,
+    "max_linear_accel_m_s2": 0.150,
+    "max_angular_vel_rad_s": 0.5236,
+    "max_angular_accel_rad_s2": 2.618,
+    "max_gripper_vel_m_s": 0.0333,
+    "max_gripper_accel_m_s2": 0.300,
+    "axis_limits": {
+      "x":       {"model": "KXL06050",      "max_vel": 0.0300, "max_accel": 0.150},
+      "y":       {"model": "KXL06075",      "max_vel": 0.0300, "max_accel": 0.150},
+      "z":       {"model": "KXL06075",      "max_vel": 0.0300, "max_accel": 0.120},
+      "rx":      {"model": "KRW04360",      "max_vel": 0.5236, "max_accel": 2.618},
+      "rz":      {"model": "KGW04040-L",    "max_vel": 0.2618, "max_accel": 1.309},
+      "ry":      {"model": "KRW06360",      "max_vel": 0.3491, "max_accel": 1.745},
+      "gripper": {"model": "PGEA-2-10-O-S", "max_vel": 0.0333, "max_accel": 0.300}
+    },
+    "watchdog_timeout_s": 0.2
+  }
+}

@@ -187,6 +187,10 @@ def start_config(
 ) -> dict[str, Any]:
     config = default_config()
     config["hal"]["mode"] = "real"
+    # HAL-native 遥操作单测显式声明传统 Omega.7 + Jodell 硬件组合。
+    config["teleop"]["source"] = "omega7"
+    config["teleop"]["gripperTeleop"]["enabled"] = True
+    config["gripper"]["driver"] = "jodell"
     config["teleop"].pop("engine", None)
     config["teleop"]["homeBeforeStart"] = home_before_start
     config["motion"]["origin"] = {
@@ -1455,6 +1459,8 @@ def test_hal_native_payload_sends_kalman_filter_toggle() -> None:
 
 def test_hal_native_payload_enables_isolated_gripper_workers_by_default() -> None:
     config = start_config()
+    config["gripper"]["driver"] = "jodell"
+    config["gripper"]["processWorkersEnabled"] = True
     config["gripper"]["jodellWorkerExePath"] = "F:/custom/JodellGripperWorker.exe"
     config["gripper"]["workerCommandTimeoutSec"] = 1.5
     mapper = TeleopMappingService(settings=FakeSettings(config), hal=FakeHal(), logs=LogService())

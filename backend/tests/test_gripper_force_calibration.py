@@ -130,6 +130,7 @@ def test_baseline_requires_enough_samples() -> None:
 
 def _config_with_calibration(apply: bool) -> dict[str, object]:
     config = default_config()
+    config["gripper"].update(driver="jodell", leftSlaveId=10, rightSlaveId=9, strokeMm=26.0)
     config["gripper"]["leftEnabled"] = True
     config["gripper"]["commandForceLimitN"] = 3.5
     config["gripper"]["forceCalibration"] = {"applyCommandForceLimit": apply, "left": _calibration(), "right": None}

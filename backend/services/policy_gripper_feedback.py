@@ -6,7 +6,7 @@ from typing import Any
 
 def gripper_target_reached(
     feedback: dict[str, Any], *, target_mm: float, stroke_mm: float,
-    sent_at_ms: float, now_ms: float,
+    sent_at_ms: float, now_ms: float, encoder_steps: int | None = None,
 ) -> bool:
     if feedback.get("positionOk") is not True:
         return False
@@ -19,21 +19,36 @@ def gripper_target_reached(
         return False
     if not sent_at_ms <= commanded <= sampled <= now_ms or now_ms - sampled > 500:
         return False
-    # 与 HAL 的 lround 保持一致；26 mm 行程每个编码计数约为 0.102 mm。
-    target_raw = math.floor((stroke_mm - target_mm) / stroke_mm * 255 + 0.5)
-    actual_raw = math.floor((stroke_mm - position) / stroke_mm * 255 + 0.5)
+    # PGEA 使用 0..1000‰ 正向编码（10 mm 行程 0.01 mm/步），旧 Jodell 使用 0..255 反向编码。
+    is_pgea = feedback.get("positionSource") == "pgea_read" or encoder_steps == 1000
+    steps = int(encoder_steps) if encoder_steps is not None else (1000 if is_pgea else 255)
+    if is_pgea:
+        target_raw = math.floor(target_mm / stroke_mm * steps + 0.5)
+        actual_raw = math.floor(position / stroke_mm * steps + 0.5)
+        # 10 mm 行程下 ±0.05 mm（5 permille）视为到位。
+        return abs(actual_raw - target_raw) <= 5
+    target_raw = math.floor((stroke_mm - target_mm) / stroke_mm * steps + 0.5)
+    actual_raw = math.floor((stroke_mm - position) / stroke_mm * steps + 0.5)
     return abs(actual_raw - target_raw) <= 1
 
 
 class GripperIncrementTracker:
     """仅用于已核验每步反馈的试运行；单次会话内累积夹爪欠行程。"""
 
-    def __init__(self, stroke_mm: float = 26, min_gap_mm: float = 1.02, max_step_mm: float = .2):
-        if not 0 <= min_gap_mm < stroke_mm or not 0 < max_step_mm <= stroke_mm:
+    def __init__(
+        self,
+        stroke_mm: float = 26,
+        min_gap_mm: float = 1.02,
+        max_step_mm: float = .2,
+        *,
+        encoder_steps: int = 255,
+    ):
+        if not 0 <= min_gap_mm < stroke_mm or not 0 < max_step_mm <= stroke_mm or encoder_steps <= 0:
             raise ValueError("invalid gripper limits")
         self.stroke = stroke_mm
         self.minimum = min_gap_mm
         self.max_step = max_step_mm
+        self.encoder_steps = int(encoder_steps)
         self.target = None
         self.anchor = None
         self.direction = 0
@@ -41,7 +56,7 @@ class GripperIncrementTracker:
         self.pending_steps = 0
 
     def next_target(self, position: float, delta: float) -> float:
-        count_mm = self.stroke / 255
+        count_mm = self.stroke / self.encoder_steps
         # 最小开口经编码量化后可能略小于毫米配置值。
         if not math.isfinite(position) or not math.isfinite(delta) or not max(0, self.minimum - count_mm * .5) <= position <= self.stroke:
             raise ValueError("invalid gripper position or increment")

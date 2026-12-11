@@ -501,6 +501,33 @@ select {
   padding: 0 12px;
 }
 
+.global-hardware-layout-dual-cam {
+  grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
+}
+
+.global-camera-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  align-items: start;
+}
+
+.camera-frame-microscope {
+  aspect-ratio: 16 / 9;
+}
+
+.camera-frame-microscope_roi {
+  aspect-ratio: 1 / 1;
+}
+
+.microscope-preview-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+  align-items: start;
+}
+
 .hardware-dashboard-page .camera-preview-compact .camera-frame {
   min-height: 0;
 }
@@ -1288,6 +1315,14 @@ select {
   gap: 8px;
 }
 
+.record-camera-layout-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.record-camera-microscope_roi {
+  aspect-ratio: 1 / 1;
+}
+
 .record-camera-panel {
   min-width: 0;
 }
@@ -1366,7 +1401,9 @@ select {
   color: white;
   cursor: pointer;
 }
-.record-camera-microscope:fullscreen { width: 100vw; height: 100vh; }
+.record-camera-microscope:fullscreen,
+.record-camera-microscope_roi:fullscreen,
+.camera-frame:fullscreen { width: 100vw; height: 100vh; }
 
 .record-microscope-reserved span { font-size: 11px; }
 .record-microscope-reserved a { color: #165c75; text-underline-offset: 3px; }

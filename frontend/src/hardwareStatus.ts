@@ -4,6 +4,7 @@
  * 先看：HardwareStatusTone → HardwareStatusRow → telemetryLinkIsLive → telemetryLinkLabel。
  * 全局阅读顺序与关联文件：docs/CODE_READING_GUIDE.md；逐文件目录：docs/SOURCE_INDEX.md。
  */
+import { isPicoTeleop, microscopeCaptureFps } from './data'
 import type {
   AppConfig,
   CameraTelemetry,
@@ -52,22 +53,30 @@ function configuredHalPort(config: AppConfig) {
 /** 硬件状态行只依赖这些 frame 字段，便于细粒度订阅。 */
 export type HardwareStatusFrameInput = Pick<
   TelemetryFrame,
-  'halOk' | 'wsOk' | 'cameras' | 'forceStatus' | 'gripperStatus' | 'teleopHands'
+  'halOk' | 'wsOk' | 'cameras' | 'forceStatus' | 'gripperStatus' | 'teleopHands' | 'picoTeleop'
 >
 
 function unknownRows(frame: HardwareStatusFrameInput, config: AppConfig): HardwareStatusRow[] {
   const port = configuredHalPort(config)
   const forceIsHkvl = config.force.source === 'hkvl_serial' || frame.forceStatus?.source === 'hkvl_serial'
-  return [
+  const rows: HardwareStatusRow[] = [
     { key: 'hal', name: 'HAL Service', value: `${port} · 状态未知`, tone: 'unknown' },
     { key: 'force-left', name: forceIsHkvl ? 'HKVL 左臂' : 'ATI 左臂', value: '--', tone: 'unknown' },
     { key: 'force-right', name: forceIsHkvl ? 'HKVL 右臂' : 'ATI 右臂', value: '--', tone: 'unknown' },
     { key: 'camera-global', name: '相机 全局', value: '--', tone: 'unknown' },
     { key: 'camera-wrist-left', name: '相机 左腕', value: '--', tone: 'unknown' },
     { key: 'camera-wrist-right', name: '相机 右腕', value: '--', tone: 'unknown' },
-    { key: 'omega7', name: 'Omega.7 左/右', value: '--', tone: 'unknown' },
-    { key: 'gripper', name: '夹爪 左/右', value: '--', tone: 'unknown' },
   ]
+  if (config.cameras.microscopeEnabled) {
+    rows.push({ key: 'camera-microscope', name: '相机 显微', value: '--', tone: 'unknown' })
+  }
+  rows.push(
+    isPicoTeleop(config)
+      ? { key: 'pico-teleop', name: 'PICO-4 遥操作', value: '--', tone: 'unknown' }
+      : { key: 'omega7', name: 'Omega.7 左/右', value: '--', tone: 'unknown' },
+    { key: 'gripper', name: '夹爪 左/右', value: '--', tone: 'unknown' },
+  )
+  return rows
 }
 
 function forceRow(
@@ -84,12 +93,36 @@ function forceRow(
   return { key, name, value, tone: 'warn' }
 }
 
-function cameraRow(key: string, name: string, camera: CameraTelemetry | undefined): HardwareStatusRow {
+function cameraRow(key: string, name: string, camera: CameraTelemetry | undefined, targetFps = 30): HardwareStatusRow {
   if (!camera) return { key, name, value: '--', tone: 'error' }
   const value = `${camera.fps.toFixed(1)} Hz`
   if (camera.health === 'error') return { key, name, value, tone: 'error' }
   if (camera.health !== 'ok') return { key, name, value, tone: 'unknown' }
-  return { key, name, value, tone: camera.fps >= 25 ? 'ok' : 'warn' }
+  const minOkFps = 25 * (targetFps / 30)
+  return { key, name, value, tone: camera.fps >= minOkFps ? 'ok' : 'warn' }
+}
+
+function picoTeleopRow(frame: Pick<TelemetryFrame, 'picoTeleop'>): HardwareStatusRow {
+  const pico = frame.picoTeleop
+  if (!pico) return { key: 'pico-teleop', name: 'PICO-4 遥操作', value: '待连接', tone: 'unknown' }
+  if (pico.estopLatched || pico.forceLatched) {
+    return { key: 'pico-teleop', name: 'PICO-4 遥操作', value: '安全锁存', tone: 'error' }
+  }
+  if (pico.error) {
+    return { key: 'pico-teleop', name: 'PICO-4 遥操作', value: '异常', tone: 'error' }
+  }
+  if (!pico.running && !pico.active) {
+    return { key: 'pico-teleop', name: 'PICO-4 遥操作', value: '未连接', tone: 'warn' }
+  }
+  if (pico.watchdogTripped || !pico.connected) {
+    return { key: 'pico-teleop', name: 'PICO-4 遥操作', value: `${pico.source} · 等待手柄`, tone: 'warn' }
+  }
+  return {
+    key: 'pico-teleop',
+    name: 'PICO-4 遥操作',
+    value: `${pico.gearName || `档位${pico.gearIndex + 1}`}${pico.rotationLocked ? ' · 锁旋' : ''}`,
+    tone: 'ok',
+  }
 }
 
 function omegaRow(frame: Pick<TelemetryFrame, 'teleopHands'>): HardwareStatusRow {
@@ -120,6 +153,27 @@ function gripperRow(frame: Pick<TelemetryFrame, 'gripperStatus'>): HardwareStatu
   const status = frame.gripperStatus
   const sides: Array<GripperSideStatus | undefined> = [status?.sides?.left, status?.sides?.right]
   const ready = sides.filter((side) => side?.ok === true && !gripperFeedbackIsQueued(side)).length
+  if (status?.pgeaManaged) {
+    const anyCritical = sides.some((side) => side?.thermalState === 'critical' || side?.ok === false || (side?.errorCode ?? 0) !== 0)
+    const anyWarn = sides.some((side) => side?.thermalState === 'warning' || side?.thermalState === 'derated' || side?.disableLatched)
+    if (anyCritical) {
+      return { key: 'gripper', name: 'PGEA 夹爪 左/右', value: `异常 · 反馈 ${ready}/2`, tone: 'error' }
+    }
+    if (status.running === true && ready === 2) {
+      return {
+        key: 'gripper',
+        name: 'PGEA 夹爪 左/右',
+        value: anyWarn ? '反馈 2/2 · 温度/锁存注意' : '反馈 2/2',
+        tone: anyWarn ? 'warn' : 'ok',
+      }
+    }
+    return {
+      key: 'gripper',
+      name: 'PGEA 夹爪 左/右',
+      value: status.running ? `反馈 ${ready}/2 · 待确认` : '未连接',
+      tone: 'warn',
+    }
+  }
   if (sides.some((side) => side?.ok === false)) {
     return { key: 'gripper', name: '夹爪 左/右', value: `反馈 ${ready}/2`, tone: 'error' }
   }
@@ -146,7 +200,7 @@ export function deriveHardwareStatusRows(
   const leftForce = frame.forceStatus?.sides?.left
   const rightForce = frame.forceStatus?.sides?.right
 
-  return [
+  const rows: HardwareStatusRow[] = [
     {
       key: 'hal',
       name: 'HAL Service',
@@ -168,7 +222,18 @@ export function deriveHardwareStatusRows(
     cameraRow('camera-global', '相机 全局', frame.cameras.find((camera) => camera.key === 'global')),
     cameraRow('camera-wrist-left', '相机 左腕', frame.cameras.find((camera) => camera.key === 'wrist_left')),
     cameraRow('camera-wrist-right', '相机 右腕', frame.cameras.find((camera) => camera.key === 'wrist_right')),
-    omegaRow(frame),
-    gripperRow(frame),
   ]
+  if (config.cameras.microscopeEnabled) {
+    rows.push(
+      cameraRow(
+        'camera-microscope',
+        '相机 显微',
+        frame.cameras.find((camera) => camera.key === 'microscope'),
+        microscopeCaptureFps(config),
+      ),
+    )
+  }
+  rows.push(isPicoTeleop(config) ? picoTeleopRow(frame) : omegaRow(frame))
+  rows.push(gripperRow(frame))
+  return rows
 }

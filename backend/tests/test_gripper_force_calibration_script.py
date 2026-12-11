@@ -124,7 +124,9 @@ def test_live_flow_never_commands_below_min_gap_and_fits(script: Any, tmp_path: 
     assert "rFC" in script.format_report(calibration, [3.0, 10.0])
 
     config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps(default_config()), encoding="utf-8")
+    cfg = default_config()
+    cfg["gripper"].update(driver="jodell", leftSlaveId=10, rightSlaveId=9, strokeMm=26.0)
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
     backup = script.apply_calibration(config_path, "left", calibration, enable_limit=False)
     saved = json.loads(config_path.read_text(encoding="utf-8"))
     assert backup.exists()

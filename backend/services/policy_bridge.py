@@ -90,7 +90,7 @@ def _axis_array(raw: Any, default: bool) -> list[bool]:
 
 
 def _clamp_gripper_target(current: float, target: float, config: dict[str, Any], max_step: float) -> float:
-    stroke = float(config.get("gripper", {}).get("strokeMm", 26.0))
+    stroke = float(config.get("gripper", {}).get("strokeMm", 10.0))
     limited = float(current) + _clamp(float(target) - float(current), max_step)
     return min(max(limited, 0.0), stroke)
 

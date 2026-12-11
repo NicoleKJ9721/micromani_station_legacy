@@ -201,22 +201,36 @@ class DatasetReplayService:
             raise _ReplayStopRequested()
         self.safety.check(token)
 
+    def _using_pgea(self, config: dict[str, Any]) -> bool:
+        router = getattr(self.svc, "gripper_router", None)
+        return bool(router is not None and hasattr(router, "is_pgea") and router.is_pgea(config))
+
+    def _pico_active(self) -> bool:
+        pico = getattr(self.svc, "pico_teleop", None)
+        return bool(pico is not None and pico.control_active())
+
     async def _read_feedback(self):
+        config = getattr(self, "_active_config", None)
         motion = await self.svc.hal.motion_state()
         pulses = motion.get("pulses")
         if not isinstance(pulses, list) or len(pulses) != 12 or any(not math.isfinite(float(v)) for v in pulses):
             raise RuntimeError("运动反馈缺失")
+        if isinstance(config, dict) and self._using_pgea(config):
+            status = await self.svc.gripper_router.status(config)
+            native = status.get("nativeStatus", {"running": False, "grippers": status.get("sides", {})})
+            return motion, native
         native = (await self.svc.hal.command("teleop.native.status", {})).get("response", {})
         return motion, native
 
     async def _observe(self, config):
+        self._active_config = config
         motion, native = await self._read_feedback()
         return self._apply_feedback(config, motion, native)
 
     def _apply_feedback(self, config, motion, native):
         self._feedback_samples = {}
         pulses = motion["pulses"]
-        if native.get("running"):
+        if native.get("running") or self._pico_active():
             raise RuntimeError("请停止示教遥操作后再回放")
         coeff = motion_pulse_per_unit(config)
         raw = []
@@ -296,7 +310,14 @@ class DatasetReplayService:
             if include_grippers and side in hardware_sides(self._participation, "grippers"):
                 # 回放结束时末帧夹爪可能仍在移动：与手动命令共用按侧待确认，断线时须取得停止反馈。
                 self.svc.commands.note_gripper_motion(side)
-                await self.svc.hal.command("gripper.replay_target", native_gripper_payload(config, side, gap))
+                if self._using_pgea(config):
+                    result = await self.svc.gripper_router.command(
+                        config, side, "target", gap, allow_during_teleop=True,
+                    )
+                    if not result.ok:
+                        raise RuntimeError(result.message or f"{side} PGEA 夹爪回放目标被拒绝")
+                else:
+                    await self.svc.hal.command("gripper.replay_target", native_gripper_payload(config, side, gap))
 
     async def _settle(self, target, config, token):
         deadline = time.monotonic() + 30.
@@ -475,11 +496,18 @@ class DatasetReplayService:
     async def _execute_motion(self, data, config, plan, token, supports_controlled_stop):
         # 停止示教会退出原有采样线程；独立启动只读采样，不下发位置。
         if self._participation["grippers"]:
-            grippers = hardware_sides(self._participation, "grippers")
-            payload = native_gripper_payload(config, grippers[0], 0.)
-            payload.update(leftGripperParticipating="left" in grippers, rightGripperParticipating="right" in grippers)
-            await self.svc.hal.command("gripper.prepare_replay", payload)
-            self._gripper_fresh_after_ms = time.time() * 1000
+            if self._using_pgea(config):
+                pgea_service = getattr(self.svc.gripper_router, "pgea_service", None)
+                if pgea_service is not None:
+                    await asyncio.to_thread(pgea_service.ensure_started, config)
+                self._gripper_fresh_after_ms = time.time() * 1000
+            else:
+                grippers = hardware_sides(self._participation, "grippers")
+                payload = native_gripper_payload(config, grippers[0], 0.)
+                payload.update(leftGripperParticipating="left" in grippers, rightGripperParticipating="right" in grippers)
+                await self.svc.hal.command("gripper.prepare_replay", payload)
+                self._gripper_fresh_after_ms = time.time() * 1000
+        self._active_config = config
         feedback_deadline = time.monotonic() + 2.
         while True:
             self._check(token)
@@ -585,6 +613,9 @@ class DatasetReplayService:
         self._check(token)
 
     async def _resume_gripper_feedback(self, config):
+        if self._using_pgea(config):
+            # PGEA 后台循环独立于 HAL-native 遥操作，回放结束后持续在线采样。
+            return
         # native.stop 会停止两侧采样。恢复日常遥测，停止确认仍只跟踪收到运动目标的侧。
         pending = self.svc.commands.unconfirmed_gripper_sides()
         payload = idle_gripper_feedback_payload(config)
@@ -638,7 +669,13 @@ class DatasetReplayService:
                 raise RuntimeError("HAL 不支持参与侧隔离，请部署配套 HAL 后回放")
             record_status = await asyncio.to_thread(self.svc.recorder.status)
             mapper = self.svc.teleop_mapper.status(config)
-            if record_status.get("active") or mapper.get("armed") or mapper.get("running") or self.svc.policy.auto_status(config)["running"]:
+            if (
+                record_status.get("active")
+                or mapper.get("armed")
+                or mapper.get("running")
+                or self._pico_active()
+                or self.svc.policy.auto_status(config)["running"]
+            ):
                 raise RuntimeError("请先停止录制、遥操作及策略执行")
             for side in hardware_sides(self._participation, "grippers"):
                 if not config["gripper"].get(f"{side}Enabled"):

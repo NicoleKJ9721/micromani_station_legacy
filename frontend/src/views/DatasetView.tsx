@@ -45,7 +45,7 @@ import { camerasEqual, useFrameField } from '../stores/frameSelectors'
 import { useTelemetryStore } from '../stores/telemetry'
 import type { EpisodeRecord } from '../types'
 
-type CameraKey = 'global' | 'wrist_left' | 'wrist_right' | 'microscope'
+type CameraKey = 'global' | 'wrist_left' | 'wrist_right' | 'microscope' | 'microscope_roi'
 type EpisodeStatus = DatasetEpisodeStatusApi
 
 interface EpisodeSample {
@@ -98,10 +98,11 @@ interface ReviewDataset {
 }
 
 const cameras: ReviewCamera[] = [
-  { key: 'global', label: '全局相机', model: 'IMX335', resolution: '1920x1080', aspectRatio: '16 / 9' },
-  { key: 'wrist_left', label: '左腕相机', model: 'IMX335', resolution: '1920x1080', aspectRatio: '16 / 9' },
-  { key: 'wrist_right', label: '右腕相机', model: 'IMX335', resolution: '1920x1080', aspectRatio: '16 / 9' },
-  { key: 'microscope', label: '显微相机', model: '4K UHD', resolution: '3840x2160', aspectRatio: '16 / 9' },
+  { key: 'global', label: '全局相机', model: 'IMX335', resolution: '640x480', aspectRatio: '4 / 3' },
+  { key: 'wrist_left', label: '左腕相机', model: 'IMX335', resolution: '640x480', aspectRatio: '4 / 3' },
+  { key: 'wrist_right', label: '右腕相机', model: 'IMX335', resolution: '640x480', aspectRatio: '4 / 3' },
+  { key: 'microscope', label: '显微全局', model: '4K UHD', resolution: '1280x720', aspectRatio: '16 / 9' },
+  { key: 'microscope_roi', label: '显微局部缩放 ROI', model: '4K 1:1 Crop', resolution: '1024x1024', aspectRatio: '1 / 1' },
 ]
 
 const axisLabels = ['X', 'Y', 'Z', 'Roll', 'Pitch', 'Yaw']
@@ -214,20 +215,31 @@ function datasetFromApi(dataset: DatasetApi): ReviewDataset {
   }
 }
 
-/** 选择当前复核流程需要的数据。 */
+/** 选择当前复核流程需要的数据（支持 4 相机 / 5 路视觉流含显微 ROI）。 */
 function camerasForReview(dataset: ReviewDataset, episode: ReviewEpisode): ReviewCamera[] {
   const resolutions = episode.cameraResolutions ?? dataset.cameraResolutions ?? {}
-  return cameras.filter(({ key }) => key !== 'microscope' || resolutions.microscope).map((camera) => {
-    const resolution = resolutions[camera.key]
-    const saved = resolution?.saved || camera.resolution
-    const capture = resolution?.capture || 'native'
-    const preview = resolution?.preview || 'native'
-    return {
-      ...camera,
-      resolution: saved,
-      model: `${camera.model} | capture ${capture} | preview ${preview}`,
-    }
-  })
+  const features = episode.featureSummary ?? dataset.featureSummary ?? {}
+  return cameras
+    .filter(({ key }) => {
+      if (key === 'microscope') return Boolean(resolutions.microscope || features['observation.images.microscope'])
+      if (key === 'microscope_roi') return Boolean(resolutions.microscope_roi || features['observation.images.microscope_roi'])
+      return true
+    })
+    .map((camera) => {
+      const resolution = resolutions[camera.key]
+      const saved = resolution?.saved || camera.resolution
+      const capture = resolution?.capture || 'native'
+      const preview = resolution?.preview || 'native'
+      const roiSuffix =
+        camera.key === 'microscope_roi' && Array.isArray(resolution?.roiCenterPx)
+          ? ` | center (${resolution.roiCenterPx[0]},${resolution.roiCenterPx[1]})`
+          : ''
+      return {
+        ...camera,
+        resolution: saved,
+        model: `${camera.model} | capture ${capture} | preview ${preview}${roiSuffix}`,
+      }
+    })
 }
 
 /** 格式化对应数值用于界面展示。 */
